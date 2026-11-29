@@ -105,13 +105,26 @@ object L {
         })
         if (Build.VERSION.SDK_INT >= 30) runCatching {
             val am = ctx.getSystemService(android.app.ActivityManager::class.java)
-            am.getHistoricalProcessExitReasons(ctx.packageName, 0, 3).forEach { r ->
-                if (r.timestamp > System.currentTimeMillis() - 86400_000L)
+            // phone15：多记 importance（被杀时在前台/前台服务/后台…）、pss/rss、进程名、status，方便判断被谁杀（系统省电、厂商清理、内存不足）
+            am.getHistoricalProcessExitReasons(ctx.packageName, 0, 5).forEach { r ->
+                if (r.timestamp > System.currentTimeMillis() - 3 * 86400_000L)
                     sys(if (r.reason == android.app.ApplicationExitInfo.REASON_CRASH || r.reason == android.app.ApplicationExitInfo.REASON_ANR ||
                             r.reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE) 'W' else 'I',
-                        "上次退出：${exitName(r.reason)} ${SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(r.timestamp))} ${r.description ?: ""}")
+                        "上次退出：${exitName(r.reason)} ${SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(r.timestamp))} ${r.description ?: ""}" +
+                            " | reason=${r.reason} 进程=${r.processName} pid=${r.pid} 当时=${importanceName(r.importance)}(${r.importance})" +
+                            " pss=${r.pss / 1024}MB rss=${r.rss / 1024}MB status=${r.status}")
             }
         }
+    }
+
+    private fun importanceName(i: Int) = when {
+        i <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND -> "前台"
+        i <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE -> "前台服务"
+        i <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE -> "可见"
+        i <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE -> "可感知"
+        i <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE -> "后台服务"
+        i <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED -> "后台缓存"
+        else -> "已结束"
     }
 
     private fun exitName(r: Int) = when (r) {
@@ -123,6 +136,13 @@ object L {
         android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "自行退出"
         android.app.ApplicationExitInfo.REASON_SIGNALED -> "被系统信号结束"
         android.app.ApplicationExitInfo.REASON_OTHER -> "其他"
+        android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "权限变更"
+        android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "资源占用过多"
+        android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "依赖进程死亡"
+        android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "初始化失败"
+        11 -> "冻结中被杀(FREEZER)"
+        13 -> "软件包状态变更"
+        14 -> "软件包更新"
         else -> "原因$r"
     }
 
@@ -223,12 +243,51 @@ object L {
             }
             // 附带本进程的系统 logcat（含原生崩溃、系统音频报错）
             if (logcatLines > 0) runCatching {
-                val p = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "$logcatLines", "--pid=${Process.myPid()}").redirectErrorStream(true).start()
                 z.putNextEntry(ZipEntry("logcat.txt"))
-                p.inputStream.use { it.copyTo(z) }
-                z.closeEntry(); p.destroy()
+                z.write(collectLogcat(logcatLines).toByteArray(Charsets.UTF_8))
+                z.closeEntry()
             }
         }
+    }
+
+    /**
+     * phone15：logcat.txt 以前常是 0 行（vivo 等机型实测）。推断原因：普通 App 只能读到自己 uid 的日志，且部分厂商默认关闭了日志缓冲
+     * （vivo 需在拨号盘输入 *#*#112#*#* 打开「日志开关」）；以前 stderr 混在输出里、空了也不知道为什么。现在：
+     *  1. 先照旧 `logcat -d --pid=本进程`；记退出码与 stderr；
+     *  2. 为空 → 不带 --pid 再读一次自己能看到的（本 uid 全部进程）；
+     *  3. 仍为空且有 Shizuku/root（注入服务那套）→ 以 shell 身份抓 `logcat -d`，只留本 App 进程、ActivityManager / lmkd / 音频相关行；
+     *  4. 都拿不到时写明原因和相关系统属性，而不是留一个空文件。
+     */
+    private fun collectLogcat(lines: Int): String {
+        val sb = StringBuilder()
+        fun run(vararg cmd: String): Triple<Int, String, String> = runCatching {
+            val p = ProcessBuilder(*cmd).start()
+            val err = StringBuilder()
+            val et = Thread { runCatching { err.append(p.errorStream.bufferedReader().readText()) } }.apply { start() }
+            val out = p.inputStream.bufferedReader().readText()
+            val done = p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+            et.join(1000)
+            if (!done) p.destroy()
+            Triple(if (done) p.exitValue() else -1, out, err.toString().trim())
+        }.getOrElse { Triple(-2, "", "${it.javaClass.simpleName}: ${it.message}") }
+        val pid = Process.myPid()
+        val a = run("logcat", "-d", "-v", "threadtime", "-t", "$lines", "--pid=$pid")
+        if (a.second.isNotBlank()) return a.second
+        sb.append("# logcat --pid=$pid 为空：exit=${a.first} stderr=${a.third.ifEmpty { "（无）" }}\n")
+        val b = run("logcat", "-d", "-v", "threadtime", "-t", "$lines")
+        if (b.second.isNotBlank()) { sb.append("# 改为不带 --pid（本 App 可见的日志）：\n").append(b.second); return sb.toString() }
+        sb.append("# logcat（不带 --pid）也为空：exit=${b.first} stderr=${b.third.ifEmpty { "（无）" }}\n")
+        val sh = runCatching {
+            val pkg = BuildConfig.APPLICATION_ID
+            com.taocrypt.micmask.inject.MicInjector.shellCmd(
+                "logcat -d -v threadtime -t 20000 | grep -E ' $pid |$pkg|ActivityManager|lmkd|LowMemoryKiller|AudioPolicy|AudioRecord|AudioFlinger|ApplicationExitInfo|vivo.*(kill|clean)|MicMask' | tail -n 3000")
+        }.getOrElse { "ERR ${it.message}" }
+        if (sh.isNotBlank() && !sh.startsWith("ERR")) { sb.append("# 以 shell 身份（Shizuku/root）抓取，只留本进程与 ActivityManager/lmkd/音频相关行：\n").append(sh).append('\n'); return sb.toString() }
+        sb.append("# shell 身份抓取不可用：${sh.take(200).ifEmpty { "（输出为空）" }}\n")
+        val props = listOf("persist.sys.log.ctrl", "persist.log.tag", "log.tag", "persist.logd.size", "ro.logd.kernel", "persist.vivo.log.enable", "sys.vivo.log", "ro.vivo.product.release.name")
+            .joinToString(" ") { k -> "$k=${run("getprop", k).second.trim().ifEmpty { "-" }}" }
+        sb.append("# 推断：系统没有给本 App 保留日志（部分厂商默认关闭日志，vivo/iQOO 可在拨号盘输入 *#*#112#*#* 打开日志开关后重现问题再导出）。相关属性：$props\n")
+        return sb.toString()
     }
 
     private fun flushQueue() {

@@ -29,7 +29,11 @@ class LinkService : Service() {
         fun stop(ctx: Context) { runCatching { ctx.stopService(Intent(ctx, LinkService::class.java)) } }
     }
 
+    private var lastType = ""
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() { L.i("传音：前台服务已停止"); super.onDestroy() }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         L.init(applicationContext); I18n.init(applicationContext)
@@ -49,11 +53,14 @@ class LinkService : Service() {
             .addAction(Notification.Action.Builder(null, tr("停止"), stop).build())
             .build()
         val mic = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (Build.VERSION.SDK_INT >= 30 && mic) {
-            runCatching { startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) }
-                .onFailure { runCatching { startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) } }
-        } else if (Build.VERSION.SDK_INT >= 29) runCatching { startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) }
-        else startForeground(NID, n)
+        // phone15：记下前台服务实际用的类型（后台被拒 microphone 时会退到 mediaPlayback；两者都失败要能在日志里看到）
+        val type = if (Build.VERSION.SDK_INT >= 30 && mic) {
+            runCatching { startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE); "mediaPlayback|microphone" }
+                .recoverCatching { e -> L.w("传音：前台服务（含 microphone）被拒：${e.message}，改 mediaPlayback"); startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK); "mediaPlayback" }
+                .getOrElse { e -> L.w("传音：前台服务启动失败：${e.message}"); "失败" }
+        } else if (Build.VERSION.SDK_INT >= 29) runCatching { startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK); "mediaPlayback" }.getOrElse { e -> L.w("传音：前台服务启动失败：${e.message}"); "失败" }
+        else { startForeground(NID, n); "legacy" }
+        if (type != lastType) { lastType = type; L.i("传音：前台服务 $type（$what）") }
         return START_NOT_STICKY
     }
 }

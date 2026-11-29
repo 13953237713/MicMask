@@ -141,6 +141,13 @@ class InjectorService : Binder {
         const val LEAD_SILENCE_MS = 150
         /** 进入通话模式后等目标应用开麦的秒数，超过才撤掉注入重新接管（alpha.3 为 2 s；alpha.9 曾改 5/10 s，alpha.10 改回 2 s） */
         const val CALL_WAIT_S = 2
+        /**
+         * phone15：「会自己开麦」的目标（按住说话类，如抖音）进入通话模式后等它自己开麦的上限（秒）。这类应用不需要我们先撤注入，
+         * 撤了反而会让它开麦的那一段录到原声（old-dy 日志：撤掉 1.0–1.7 s，期间抖音已开麦）
+         */
+        const val CALL_WAIT_SELF_S = 5
+        /** 已知会自己开麦的应用（按住说话）：首次就不撤注入；其余靠运行中学习（见 selfOpeners） */
+        val SELF_OPEN_SEED = setOf("com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite", "com.ss.android.ugc.live")
     }
 
     // ------------------------------------------------------------ 状态
@@ -999,7 +1006,7 @@ class InjectorService : Binder {
     @Volatile private var tunePl = false
     @Volatile private var tuneDnIn = false
     @Volatile private var tuneDnOut = false
-    /** 输入麦克风 0=自动 1=机身麦 2=耳机麦（旧版 App 不传 → 自动）；开始变声时生效 */
+    /** 输入麦克风 0=自动 1=机身麦 2=耳机麦 3=蓝牙耳机（phone15；旧版 App 不传 → 自动）；开始变声时生效，变声中每 1 s 重选 */
     @Volatile private var tuneMic = 0
     /** 声纹门限：开关、阈值、录入的声纹嵌入（旧版 App 不传 → 关）；即时生效 */
     @Volatile private var tuneVpOn = false
@@ -1021,7 +1028,49 @@ class InjectorService : Binder {
         val head = mics.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET || it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET }
         val builtin = mics.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC }
         if (warn && tuneMic == 2 && head == null) slog('W', "输入麦克风选了耳机麦，但没找到 USB/有线耳机麦 → 用机身麦")
-        return when (tuneMic) { 1 -> builtin ?: head; else -> head ?: builtin }
+        // phone15：蓝牙耳机（SCO / LE Audio）。没连上就回退「自动」（有线/USB 耳机麦优先，否则机身麦）；「自动」不主动选蓝牙（行为不变）
+        val bt = if (tuneMic == 3) mics.firstOrNull { it.type in BT_IN_TYPES } else null
+        if (warn && tuneMic == 3 && bt == null) slog('W', "输入麦克风选了蓝牙耳机，但没找到蓝牙耳机麦（SCO/LE）→ 回退自动")
+        return when (tuneMic) { 1 -> builtin ?: head; 3 -> bt ?: head ?: builtin; else -> head ?: builtin }
+    }
+    /** TYPE_BLUETOOTH_SCO(7)、TYPE_BLE_HEADSET(26，API 31) */
+    private val BT_IN_TYPES = setOf(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, 26)
+    /** 我们为蓝牙输入打开的通信设备 / SCO（停止时还原）；只在 shell 的 liveLoop 线程与看门狗线程里改 */
+    @Volatile private var btCommSet = false
+    @Volatile private var btScoStarted = false
+    /**
+     * 打开蓝牙耳机的通话链路（SCO / LE Audio 的录音只有通信链路建立后才有声音）：
+     * API 31+ 用 setCommunicationDevice(蓝牙 SCO / BLE 耳机)，旧版 startBluetoothSco + setBluetoothScoOn。返回是否已就绪/已发起。
+     */
+    private fun btEnable(): Boolean = runCatching {
+        val m = am ?: return false
+        if (Build.VERSION.SDK_INT >= 31) {
+            val dev = m.availableCommunicationDevices.firstOrNull { it.type in BT_IN_TYPES } ?: run { slog('W', "蓝牙耳机：没有可用的通信设备（SCO/LE）"); return false }
+            if (m.communicationDevice?.id == dev.id) { slog('I', "蓝牙耳机：通信设备已是 ${dev.type}/${dev.productName}"); return true }
+            val ok = m.setCommunicationDevice(dev)
+            if (ok) btCommSet = true
+            slog(if (ok) 'I' else 'W', "蓝牙耳机：setCommunicationDevice(${dev.type}/${dev.productName}) → $ok")
+            ok
+        } else {
+            @Suppress("DEPRECATION") run { m.startBluetoothSco(); m.isBluetoothScoOn = true }
+            btScoStarted = true
+            slog('I', "蓝牙耳机：startBluetoothSco（旧版系统）")
+            true
+        }
+    }.getOrElse { slog('W', "蓝牙耳机：打开通话链路失败 ${describe(it)}"); false }
+    /** 还原：只撤我们自己打开的 */
+    private fun btRestore(why: String) {
+        val m = am ?: return
+        if (btCommSet) { runCatching { if (Build.VERSION.SDK_INT >= 31) m.clearCommunicationDevice() }; btCommSet = false; slog('I', "蓝牙耳机：已还原通信设备（$why）") }
+        if (btScoStarted) { @Suppress("DEPRECATION") runCatching { m.isBluetoothScoOn = false; m.stopBluetoothSco() }; btScoStarted = false; slog('I', "蓝牙耳机：已停止 SCO（$why）") }
+    }
+    /** 记录实际录音设备与采样率（SCO 设备常是 16k/8k；AudioRecord 按 48k 建，系统 RecordThread 负责重采样到管线采样率） */
+    private fun logRoute(r: android.media.AudioRecord, tag: String) = runCatching {
+        val rd = r.routedDevice
+        val rates = rd?.sampleRates?.takeIf { it.isNotEmpty() }?.joinToString("/") ?: "任意"
+        val warn = r.sampleRate != SR
+        slog(if (warn) 'W' else 'I', "$tag 实际输入 ${rd?.type}/${rd?.productName}（id ${rd?.id}，设备采样率 $rates）录音采样率 ${r.sampleRate}" +
+            (if (warn) "（≠ 管线 $SR，需重采样！）" else "（= 管线 $SR，低采样率设备由系统重采样）"))
     }
     /** 读高级参数并套到现有引擎；返回是否需要重载 */
     private fun readTune(d: android.os.Parcel): Boolean {
@@ -1034,7 +1083,7 @@ class InjectorService : Binder {
         if (d.dataAvail() >= 4) tunePl = d.readInt() != 0
         if (d.dataAvail() >= 4) tuneDnIn = d.readInt() != 0
         if (d.dataAvail() >= 4) tuneDnOut = d.readInt() != 0
-        if (d.dataAvail() >= 4) tuneMic = d.readInt().coerceIn(0, 2)
+        if (d.dataAvail() >= 4) tuneMic = d.readInt().coerceIn(0, 3)
         if (d.dataAvail() >= 12) {
             tuneVpOn = d.readInt() != 0; tuneVpThr = d.readFloat()
             val n = d.readInt()
@@ -1541,12 +1590,14 @@ class InjectorService : Binder {
                 slog('I', "LIVE 回声消除 可用=${android.media.audiofx.AcousticEchoCanceler.isAvailable()} 已开=${aec?.enabled} 系统降噪效果 已开=${ns?.enabled}（录音源=$liveSource）")
                 // 指定真麦：小米 A13 实测自己的录音被路由到注入通道（设备 25 remote submix），录到的是静音，还和目标应用抢通道
                 runCatching {
-                    slog('I', "输入麦克风选择=${listOf("自动", "机身麦", "耳机麦").getOrElse(tuneMic) { "?" }}")
+                    slog('I', "输入麦克风选择=${listOf("自动", "机身麦", "耳机麦", "蓝牙耳机").getOrElse(tuneMic) { "?" }}")
                     val want = pickMic(true)
                     curMicId = want?.id ?: -1
+                    if (want != null && want.type in BT_IN_TYPES) btEnable()
                     if (want != null) slog('I', "LIVE 指定输入设备 ${want.type}/${want.productName} → ${r.setPreferredDevice(want)}")
                 }
                 r.startRecording()
+                if (tuneMic == 3) Thread({ runCatching { Thread.sleep(600) }; if (curRec === r || curRec == null) logRoute(r, "蓝牙耳机：") }, "bt-route").apply { isDaemon = true; start() }
                 lastReadNs = System.nanoTime()
                 val rd = runCatching { r.routedDevice }.getOrNull()
                 slog(if (rd?.type == android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX) 'W' else 'I', "LIVE 开始：src=$liveSource semis=$liveSemis dev=${rd?.type}/${rd?.productName}" +
@@ -1625,11 +1676,22 @@ class InjectorService : Binder {
                     runCatching { Thread.sleep(200) }
                     // 目标开麦检测（只 AI 外部模式用）：放在看门狗线程（每 200 ms 一次），不在读麦/写出的主循环里做 binder 调用。
                     // 第一次只记基线：开始变声时目标已在录不算开麦
+                    val rc = recCount()
                     if (liveExternal) {
-                        val rc = recCount()
                         if (tgtPrev == 0 && rc > 0) tgtOpenNs.set(System.nanoTime())
-                        tgtPrev = rc
-                    } else tgtPrev = -1
+                    }
+                    // phone15：目标开麦（0 → ≥1）→ 重置快速重新接管的次数；通话模式下自己开的麦 → 学习「会自己开麦」
+                    if (tgtPrev == 0 && rc > 0) {
+                        retakeCount = 0
+                        val m0 = runCatching { am?.mode ?: -9 }.getOrDefault(-9)
+                        if ((m0 == AudioManager.MODE_IN_COMMUNICATION || m0 == AudioManager.MODE_IN_CALL) && policy != null && !cycling) noteSelfOpen("通话中未撤注入时开麦", learn = true)
+                    }
+                    tgtPrev = rc
+                    // phone15：注入串道检测（目标在录时每 200 ms 查一次路由，异常就快速重新接管）
+                    if (rc > 0) {
+                        val m1 = runCatching { am?.mode ?: -9 }.getOrDefault(-9)
+                        routeCheck(m1 == AudioManager.MODE_IN_COMMUNICATION || m1 == AudioManager.MODE_IN_CALL, curRec)
+                    }
                     val r = curRec ?: continue
                     // 中途插拔耳机：每 1 s 按「输入麦克风」设置重选一次，变了就改录音的首选设备（不重建录音）
                     if (++micChk >= 5) {
@@ -1638,8 +1700,20 @@ class InjectorService : Binder {
                             val want = pickMic(false)
                             val id = want?.id ?: -1
                             if (id != curMicId && want != null) {
+                                val wasBt = btCommSet || btScoStarted
+                                val isBt = want.type in BT_IN_TYPES
+                                // phone15：蓝牙耳机断开 → 回退自动并提示；重新连上 → 再打开通话链路切回蓝牙
+                                if (wasBt && !isBt) {
+                                    if (tuneMic == 3) {
+                                        btRestore("蓝牙耳机已断开")
+                                        micHint = "蓝牙耳机已断开，输入已回退自动"
+                                        slog('W', "蓝牙耳机已断开 → 输入回退自动（${want.type}/${want.productName}）")
+                                    } else btRestore("输入通道改为${listOf("自动", "机身麦", "耳机麦").getOrElse(tuneMic) { "?" }}")
+                                }
+                                if (isBt) { btEnable(); if (micHint.startsWith("蓝牙耳机已断开")) micHint = "" }
                                 curMicId = id
                                 slog('I', "输入设备变化 → ${want.type}/${want.productName} ${r.setPreferredDevice(want)}")
+                                if (isBt) Thread({ runCatching { Thread.sleep(600) }; logRoute(r, "蓝牙耳机：") }, "bt-route").apply { isDaemon = true; start() }
                             }
                         }
                     }
@@ -1850,7 +1924,11 @@ class InjectorService : Binder {
                             else {
                                 // alpha.10：等待改回 2 s（alpha.9 的 5/10 s 会让 vivo 先开变声再打微信的无声变长：微信要等我们撤了才开麦）。
                                 // TB323FU 的问题在于接通时模式闪一下又撤一次，已由「每通只撤一次 + 连续离开 ≥ 3 s 才算结束」解决，与等待长短无关
-                                val need = CALL_WAIT_S
+                                // phone15：前台是「会自己开麦」的应用（抖音按住说话等）→ 不先撤注入，等它自己开麦（≤ CALL_WAIT_SELF_S），
+                                // 开麦后若注入没生效由快速重新接管（routeCheck）补救；超时仍没开麦才按老办法撤
+                                val selfPkg = if (callSec >= CALL_WAIT_S) fgSelfOpener() else null
+                                val need = if (selfPkg != null) CALL_WAIT_SELF_S else CALL_WAIT_S
+                                if (selfPkg != null && callSec == CALL_WAIT_S) slog('I', "进入通话模式 $callSec s，前台 $selfPkg 会自己开麦：不撤注入，最多再等 ${CALL_WAIT_SELF_S - CALL_WAIT_S} s")
                                 if (callSec >= need) {
                                     callCycled = true
                                     val why = "进入通话模式 $callSec s 仍没看到目标应用录音（等待上限 ${need} s，${if (!scopeAll) "手动目标" else "自动识别"}）"
@@ -2187,6 +2265,7 @@ class InjectorService : Binder {
             if (softAec?.ready == true) runCatching { aecReport("停止时") }
             runCatching { softAec?.release() }; softAec = null; aecPrevRef.clear(); aecDuck.reset()
             runCatching { rec?.release() }
+            btRestore("变声停止")
             if (running) disarm("live-end")
         }
     }
@@ -2278,6 +2357,120 @@ class InjectorService : Binder {
         else { t.play(); track = t; slog('W', "注入轨道已重建"); true }
     }.getOrElse { slog('W', "注入轨道重建失败", it); false }
 
+    // ---- phone15：通话接管 v2（抖音按住说话）
+    /**
+     * 会自己开麦的目标应用包名（进入通话模式后不用等我们撤注入就会开始录音）。种子 + 运行中学习，存到模型目录下 self_open.txt。
+     * 学习条件：通话模式下、注入策略在、没在撤（cycling=false）时目标开始录音。
+     */
+    private val selfOpeners: MutableSet<String> by lazy {
+        val f = java.io.File(MODEL_DIR, "self_open.txt")
+        java.util.Collections.synchronizedSet(LinkedHashSet<String>(SELF_OPEN_SEED).apply {
+            runCatching { if (f.isFile) f.readLines().map { it.trim() }.filter { it.isNotEmpty() && it.length < 200 }.take(50).forEach { add(it) } }
+        })
+    }
+    /** 当前在录音的目标应用包名（排除我们自己）；拿不到为空 */
+    private fun recordingTargets(): List<Pair<Int, String>> = runCatching {
+        val list = am?.activeRecordingConfigurations ?: return emptyList()
+        val c = android.media.AudioRecordingConfiguration::class.java
+        val gu = c.getMethod("getClientUid")
+        val pm = shellCtx?.packageManager
+        list.mapNotNull { r ->
+            val u = gu.invoke(r) as Int
+            if (u < 10000 || u == callerUid || u == Process.myUid() || u == ShellAudioRecord.REC_UID) return@mapNotNull null
+            if (!scopeAll && u !in targetUids) return@mapNotNull null
+            val pkg = (runCatching { c.getMethod("getClientPackageName").invoke(r) as String? }.getOrNull()) ?: runCatching { pm?.getNameForUid(u) }.getOrNull() ?: ""
+            u to pkg.substringBefore(':')
+        }
+    }.getOrDefault(emptyList())
+    /** 前台目标是否已知会自己开麦（前台判定走 binder，只在需要时调） */
+    private fun fgSelfOpener(): String? = runCatching { fgTarget()?.takeIf { it in selfOpeners } }.getOrNull()
+    /** 记下「目标自己开了麦」：learn=true 时把包名加入 selfOpeners 并落盘 */
+    private fun noteSelfOpen(why: String, learn: Boolean) {
+        if (!learn) return
+        for ((_, pkg) in recordingTargets()) {
+            if (pkg.isEmpty() || pkg in selfOpeners) continue
+            selfOpeners += pkg
+            runCatching { java.io.File(MODEL_DIR, "self_open.txt").writeText(selfOpeners.joinToString("\n")) }
+            slog('I', "通话接管：记住 $pkg 进入通话后会自己开麦（$why），以后不先撤注入")
+        }
+    }
+
+    /**
+     * phone15：注入「串道」检测 + 快速重新接管。
+     * old-dy 日志（vivo V2329A，抖音 src=7）：shell 也用 src=7（通话/回声消除）录真麦，两路 VOICE_COMMUNICATION 共用一个输入流，
+     *  - 抖音在注入策略已注册时开麦 → 两路都被路由到注入通道（设备=25 REMOTE_SUBMIX）：shell 录到的是自己的注入输出（回环），变声「无效」；
+     *  - 撤掉策略时开麦 → 两路都在机身麦（设备=15），抖音录到原声；之后重新注册策略 → 抖音=25、shell=15，正常（18:03:04 那次）。
+     * 所以：目标在录、而 shell 自己被路由进注入通道，或（通话模式下）目标还在真麦上 → 立刻重新注册一次策略（先建新再撤旧，
+     * 中间写入切到新轨道，旧通道里只剩静音而不是原声；建新失败才退回先撤后建）。每次目标开麦最多 2 次，两次之间至少 1.5 s。
+     * （推断：AudioPolicyManager 只在注册/注销策略时重新评估已在录音的客户端路由；同源共用输入时后开的一路决定整条输入的设备）
+     */
+    @Volatile private var retakeCount = 0
+    @Volatile private var retakeLastNs = 0L
+    private fun routeCheck(inCall: Boolean, ownRec: android.media.AudioRecord?) {
+        if (policy == null || cycling || !running) return
+        val now = System.nanoTime()
+        if (retakeCount >= 2 || now - retakeLastNs < 1_500_000_000L) return
+        val tg = runCatching {
+            val list = am?.activeRecordingConfigurations ?: return
+            val gu = android.media.AudioRecordingConfiguration::class.java.getMethod("getClientUid")
+            list.filter { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && (scopeAll || u in targetUids) }
+        }.getOrNull() ?: return
+        if (tg.isEmpty()) return
+        val sub = android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+        val realMic = setOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC, android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            android.media.AudioDeviceInfo.TYPE_USB_HEADSET, android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, 26)
+        val ownDev = runCatching { ownRec?.routedDevice?.type }.getOrNull()
+        val tgOnMic = tg.any { runCatching { it.audioDevice?.type }.getOrNull() in realMic }
+        val why = when {
+            ownDev == sub -> "本机录音被路由进注入通道（录到的是自己的输出）"
+            inCall && tgOnMic -> "通话中目标应用仍在真麦上（没被注入）"
+            else -> return
+        }
+        retakeCount++; retakeLastNs = now
+        quickRetake("$why ${recDetail()}")
+    }
+    /** 快速重新接管：先建新策略 + 新注入轨道、写入切过去，再撤旧策略；新的建不起来才退回「先撤后建」 */
+    private fun quickRetake(why: String) {
+        if (cycling) return
+        val c = shellCtx; val m = am
+        if (c == null || m == null || !running) return
+        val gen = armGen
+        val t0 = System.nanoTime()
+        slog('W', "快速重新接管：$why")
+        val oldPol = policy; val oldTrack = track; val oldMix = mixObj
+        policy = null   // buildAndRegister 失败时会 unregister() 当前 policy，先摘下旧的，别误撤
+        val err = runCatching { buildAndRegister(targetUids, c, m) }.getOrElse { describe(it) }
+        if (err == null && gen == armGen && running) {
+            // 新轨道已在 track 上，注入写出立刻改写新通道；旧轨道/旧策略随后撤掉
+            runCatching { Thread.sleep(30) }
+            runCatching { oldTrack?.stop() }; runCatching { oldTrack?.release() }
+            if (oldPol != null) runCatching {
+                AudioManager::class.java.getMethod("unregisterAudioPolicy", Class.forName("android.media.audiopolicy.AudioPolicy")).invoke(m, oldPol)
+            }.onFailure { slog('W', "快速重新接管：撤旧策略失败", it) }
+            slog('I', "快速重新接管完成（先建后撤，${(System.nanoTime() - t0) / 1_000_000}ms）${recDetail()}")
+            return
+        }
+        // 先建后撤不行（系统不许重复注册同类策略等）：还原旧的，再走「撤 → 立刻重建」
+        slog('W', "快速重新接管：先建后撤失败（${err ?: "已停止"}），改为撤掉后立刻重建")
+        if (policy != null && policy !== oldPol) unregister()
+        policy = oldPol; track = oldTrack; mixObj = oldMix
+        if (!running || gen != armGen) return
+        cycling = true
+        try {
+            runCatching { track?.stop() }; runCatching { track?.release() }; track = null
+            unregister()
+            var e2: String? = null
+            for (i in 0 until 3) {
+                if (!running || gen != armGen) return
+                e2 = buildAndRegister(targetUids, c, m)
+                if (e2 == null) break
+                unregister(); Thread.sleep(100)
+            }
+            if (e2 != null) { slog('E', "快速重新接管失败：$e2"); lastError = e2; running = false }
+            else slog('I', "快速重新接管完成（撤后重建，${(System.nanoTime() - t0) / 1_000_000}ms）${recDetail()}")
+        } finally { if (gen == armGen) cycling = false }
+    }
+
     /** 通话开始后重新接管中（注入策略暂时撤掉），这期间写注入轨道直接丢弃 */
     @Volatile private var cycling = false
     @Volatile private var armGen = 0
@@ -2298,9 +2491,11 @@ class InjectorService : Binder {
                 track = null
                 unregister()
                 val t0 = System.nanoTime()
-                while (running && !appRecording() && System.nanoTime() - t0 < 3_000_000_000L) Thread.sleep(100)
+                // phone15：轮询 100 → 20 ms、看到对方开麦后的等待 200 → 50 ms：撤掉期间对方录的是原声，越快接回越好
+                while (running && !appRecording() && System.nanoTime() - t0 < 3_000_000_000L) Thread.sleep(20)
                 val seen = appRecording()
-                Thread.sleep(200)
+                if (seen) noteSelfOpen("撤掉后开麦", learn = false)
+                Thread.sleep(50)
                 if (!running || gen != armGen) return@Thread
                 val c = shellCtx; val m = am
                 // alpha.9：注册失败不再立刻结束变声，间隔 0.3 s 重试 2 次（撤掉期间注入的声音是丢掉的，越快接回越好）

@@ -26,6 +26,10 @@
         tools:ignore="ProtectedPermissions" />
     <!-- 系统权限模式下 LiveService 以 mediaPlayback|microphone 启动（其他模式仍只传 mediaPlayback） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- 输入通道「蓝牙耳机」（phone15）：选择时才申请 BLUETOOTH_CONNECT（API 31+）；旧版系统 startBluetoothSco 需要 BLUETOOTH / MODIFY_AUDIO_SETTINGS -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.INTERNET" />

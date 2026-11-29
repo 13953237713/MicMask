@@ -270,6 +270,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var hubWant = false; private set
     /** 最近一次测速选出的配置「声码器;HuBERT 是否 NPU」，性能测试据此自动采用 */
     @Volatile var benchCfg = ""
+    /** 本次加载里有拆分声码器通路试跑/准备出错（区别于「测了但不更快」） */
+    @Volatile var vocTrialFailed = false
     fun setVocoder(v: Int): Boolean { val n = (v and 3).coerceIn(0, 3); val h = v and 4 != 0; val c = n != vocoder || h != hubWant; vocoder = n; hubWant = h; return c }
     /** 取 QNN 库目录（只在注入进程里设置；返回 null = 不用 NPU） */
     @Volatile var qnnDirProvider: (() -> File?)? = null
@@ -311,6 +313,13 @@ class LiveRvc(private val open0: (String) -> Any?) {
         if (wLag.isEmpty()) return "blk:${BLOCK * 10};n:0;gated:$gated;drop:$dropped"
         return "blk:${BLOCK * 10};feat:${pct(wFeat.toList(), .5)};syn:${pct(wSyn.toList(), .5)};lag:${pct(wLag.toList(), .5)};" +
             "fp95:${pct(wFeat.toList(), .95)};sp95:${pct(wSyn.toList(), .95)};lp95:${pct(wLag.toList(), .95)};over:$nOver;n:$nBlocks;drop:$dropped;gated:$gated"
+    }
+    @Volatile private var spikeTolerated = 0L
+    /** 稳态余量：最近窗口（≥8 块）特征 / 合成中位数都不超过块长的 75%（单线程 executor 下第 3 块只是排队，不会越积越多） */
+    @Synchronized private fun steadyHeadroom(): Boolean {
+        if (wLag.size < 8) return false
+        val lim = BLOCK * 10 * 3 / 4
+        return pct(wFeat.toList(), .5) <= lim && pct(wSyn.toList(), .5) <= lim
     }
     @Synchronized private fun record(feat: Long, syn: Long, lag: Long) {
         wFeat.addLast(feat); wSyn.addLast(syn); wLag.addLast(lag)
@@ -490,11 +499,12 @@ class LiveRvc(private val open0: (String) -> Any?) {
             repeat(3) { runSplit(vp, ph0, pi, pf); a += lastPreMs; b += lastDecMs }
             L.i("live 声码器测速：${vp.kind} 前半图 ${a / 3}ms + 声码器 ${b / 3}ms = ${(a + b) / 3}ms（${vp.desc}）")
             (a + b) / 3
-        }.onFailure { L.e("live 声码器 ${vp.kind} 试跑失败", it) }.getOrNull()
+        }.onFailure { vocTrialFailed = true; L.e("live 声码器 ${vp.kind} 试跑失败", it) }.getOrNull()
         val cands = ArrayList<Pair<VocPath, Long>>()
+        vocTrialFailed = false
         if (vocoder == 0 || vocoder == 2) runCatching { buildVoc(open(pick.name), netG!!) }.onFailure { L.e("live NEON 声码器准备失败", it) }.getOrNull()
             ?.let { vp -> bench(vp)?.let { cands += vp to it } ?: vp.close() }
-        if (vocoder == 0 || vocoder == 3) runCatching { buildNpu(open(pick.name), netG!!, ph0, pi, pf) }.onFailure { L.e("live NPU 声码器准备失败", it) }.getOrNull()
+        if (vocoder == 0 || vocoder == 3) runCatching { buildNpu(open(pick.name), netG!!, ph0, pi, pf) }.onFailure { vocTrialFailed = true; L.e("live NPU 声码器准备失败", it) }.getOrNull()
             ?.let { vp -> bench(vp)?.let { cands += vp to it } ?: vp.close() }
         if (ortMs >= 0) L.i("live 声码器测速：ORT 整图 ${ortMs}ms")
         val forced = cands.firstOrNull { (vocoder == 2 && it.first.kind == "NEON") || (vocoder == 3 && it.first.kind == "NPU") }
@@ -512,7 +522,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
         val tier = if (BLOCK <= 25) "高级" else if (BLOCK <= 30) "标准" else "省电"
         benchSummary = (if (compatOf(netG!!) != null) "兼容模式·" else "") + "${tier}档：每步 ${BLOCK * 10}ms · 特征 ${featMs}ms · 合成 ${synMs}ms · 负载 ${"%.0f".format((if (serial) synMs + featMs else maxOf(synMs, featMs)) * 100.0 / (BLOCK * 10))}%${if (serial) " · 串行" else ""}$vocNote"
         L.i("live 选用 ${pick.name} → $benchSummary")
-        benchCfg = "${best?.first?.kind ?: "ORT"};${if (hubertNpu) 1 else 0}"
+        // phone15：第三段 fail = 有拆分通路（NPU/NEON）不是「更慢」而是「试跑出错」（如 QNN 6031/6033，NPU 被占用或上下文没释放）。
+        // 性能测试据此不把「ORT 整图」钉死成用户设置（11-28 21:42 就是这样被钉成 ORT，之后一直没用上 NPU 声码器）
+        benchCfg = "${best?.first?.kind ?: "ORT"};${if (hubertNpu) 1 else 0}" + if (best == null && vocTrialFailed) ";fail" else ""
         if ((if (serial) synMs + featMs else maxOf(synMs, featMs)) > BLOCK * 10) L.w("live 本机最快的档位也超预算，会断音")
         if (pinBig) CpuPin.pinSelf("加载后")   // ORT 线程池在建会话时才创建，再绑一次
         onConfig?.invoke(BLOCK * 10)
@@ -870,7 +882,10 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 // 若中途还有未处理的新样本，这一步的窗口其实"超前"了 fresh 个样本；量很小，忽略
                 val id = ++blkSeq
                 // 开始后 2 s 内允许多 1 块在途：首块常因冷启动（页回收 / 降频 / 游戏抢核）慢，宁可晚一点也不丢首句
-                val cap = if (System.nanoTime() - startT < 2_000_000_000L) 3 else 2
+                // phone15：稳态有余量（最近 ≥8 块的特征、合成中位数都 ≤ 块长 75%）时，偶发尖峰（降频 / GC / 抢核，old-dy 日志合成 466ms）
+                // 也多容 1 块在途：晚 1 块出声，由 shell 侧积压裁剪吸收，比直接补 300 ms 静音（断音）好。真跟不上（中位数超）仍按 2 块丢
+                val cap = if (System.nanoTime() - startT < 2_000_000_000L) 3 else if (steadyHeadroom()) 3 else 2
+                if (cap == 3 && inflight.get() == 2 && System.nanoTime() - startT >= 2_000_000_000L) { spikeTolerated++; if (spikeTolerated % 20 == 1L) L.i("live 块#$id 尖峰容忍：在途 2 块但稳态有余量，多排 1 块不丢（累计 $spikeTolerated 次）") }
                 if (inflight.get() >= cap) {
                     dropped++
                     L.w("live 块#$id 丢弃：处理跟不上（在途 ${inflight.get()}），补静音 ${BLOCK * 10}ms")
@@ -1121,9 +1136,13 @@ class LiveRvc(private val open0: (String) -> Any?) {
         val t = System.nanoTime()
         val s = QnnHubert.open(env, dir, f, 16320, cpu, featOut()) ?: return featMs
         val z = FloatArray(16320) { (Math.random().toFloat() - 0.5f) * 0.1f }
-        QnnHubert.run(env, s, z, featOut())
         var ms = 0L
-        repeat(3) { val a = System.nanoTime(); QnnHubert.run(env, s, z, featOut()); ms += System.nanoTime() - a }
+        // phone15：试跑出错（如 QNN 6033）时必须关掉这个 QNN 会话再抛出。以前直接抛出、会话泄漏，HTP 资源不释放，
+        // 紧接着 NPU 声码器试跑就报 6031（11-28 21:42 性能测试），于是性能测试把声码器钉成了 ORT 整图
+        try {
+            QnnHubert.run(env, s, z, featOut())
+            repeat(3) { val a = System.nanoTime(); QnnHubert.run(env, s, z, featOut()); ms += System.nanoTime() - a }
+        } catch (e: Throwable) { runCatching { s.close() }; throw e }
         ms /= 3_000_000
         L.i("live NPU HuBERT 就绪：${ms}ms（CPU ${hubMs}ms），用时 ${(System.nanoTime() - t) / 1_000_000}ms")
         if (hubMs > 0 && ms >= hubMs) { L.w("live NPU HuBERT 不比 CPU 快，不用"); s.close(); return featMs }

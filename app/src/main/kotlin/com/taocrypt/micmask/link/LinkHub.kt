@@ -75,6 +75,10 @@ data class LinkState(
     val addrs: List<MmNet.LocalAddr> = emptyList(),
     /** 上一次搜索结束时一个设备也没找到（提示跨网段请手填） */
     val searchEmpty: Boolean = false,
+    /** 自动连接的发送在「接收注入」期间暂停（不开本机麦，只保活连接）；用户手动点发送才改为双向（2.1.1 phone15） */
+    val txHold: Boolean = false,
+    /** 双向：接收注入 + 发送取真麦（会开本机麦，部分 App 可能被系统并发录音仲裁静音） */
+    val biDir: Boolean = false,
     // 本机
     val name: String = "",
     val ips: List<String> = emptyList(),
@@ -328,7 +332,11 @@ object LinkHub {
         if (app == null || !autoOn()) return
         if (rxWanted() && !rxRun) { L.i("传音：自动连接 恢复接收（$reason）"); startReceive(user = false) }
         if (txRun || userStoppedTx) return
-        val cands = savedTargets()
+        // phone15：正在接收某台设备（握手已成功）时，自动连接不顺带向它发送（发送会取真麦 → 开本机麦 → 并发录音仲裁静音目标 App）。
+        // 只有用户手动点发送才双向
+        val rxId = rxPeerId
+        val cands = savedTargets().filter { rxId.isEmpty() || it.id.isEmpty() || !sameDev(it.id, rxId) }
+        if (rxId.isNotEmpty() && cands.size < savedTargets().size) L.i("传音：自动连接 跳过向「正在发来音频的设备」发送（ID ${rxId.take(8)}），只有手动点发送才双向")
         if (cands.isEmpty()) return
         if (!hasMic() && !MicInjector.liveOn) { L.i("传音：自动连接 跳过发送：没有录音权限"); return }
         autoWindowUntil = System.currentTimeMillis() + 20_000
@@ -348,6 +356,11 @@ object LinkHub {
         if (sv.id.isNotEmpty() && d.id.isNotEmpty() && (sv.host != d.host || sv.port != d.port) && sv.isTarget) synchronized(savedLock) {
             L.i("传音：自动连接 mDNS 认出已保存设备「${sv.label}」（ID ${sv.id.take(8)}）新地址 ${d.host}:${d.port}（原 ${sv.host}:${sv.port}）")
             storeSaved(_state.value.saved.map { if (it.key == sv.key) it.copy(host = d.host, port = d.port) else it })
+        }
+        val rxId = rxPeerId
+        if (rxId.isNotEmpty() && sv.id.isNotEmpty() && sameDev(sv.id, rxId) && autoOn() && !txRun && System.currentTimeMillis() < autoWindowUntil) {
+            L.i("传音：自动连接 mDNS 发现「${sv.label}」，它正在向本机发送音频 → 不自动反向发送（只有手动点发送才双向）")
+            return
         }
         if (autoOn() && !txRun && !userStoppedTx && System.currentTimeMillis() < autoWindowUntil && sv.isTarget && sv.proto == proto && (proto != PROTO_MM || sv.code.length == 6)) {
             L.i("传音：自动连接 mDNS 发现已配对设备「${sv.label}」→ 连接 ${d.host}:${d.port}")
@@ -533,10 +546,27 @@ object LinkHub {
         } else { runCatching { wifiLock?.release() }; wifiLock = null }
     }
 
+    /**
+     * phone15：传音收发进行中再持有 CPU 唤醒锁（PARTIAL）。前台服务只保证进程优先级，息屏后 CPU 仍可能被深度休眠/厂商省电挂起，
+     * 网络收发线程停下来就会心跳超时断开（Wi-Fi 低延迟锁只管网卡）。收发都停时释放。
+     */
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private fun holdWake(on: Boolean) {
+        val c = app ?: return
+        if (on) {
+            if (wakeLock?.isHeld == true) return
+            runCatching {
+                val pm = c.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "MicMask:link").apply { setReferenceCounted(false); acquire() }
+                L.i("传音：已持有 CPU 唤醒锁 + Wi-Fi 低延迟锁（收发进行中）")
+            }.onFailure { L.w("传音：CPU 唤醒锁失败 ${it.message}") }
+        } else if (wakeLock != null) { runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }; wakeLock = null; L.i("传音：已释放 CPU 唤醒锁") }
+    }
+
     private fun serviceSync() {
         val c = app ?: return
         val on = _state.value.txOn || _state.value.rxOn
-        holdWifi(on)
+        holdWifi(on); holdWake(on)
         if (on) LinkService.start(c) else LinkService.stop(c)
     }
 
@@ -563,6 +593,13 @@ object LinkHub {
     /** 用户手动开始发送（点设备、点已保存设备或手填地址） */
     fun startSend(host: String, port: Int, label: String, code: String = "", devId: String = "") {
         userStoppedTx = false
+        // phone15：已有一条「自动连接」的发送（接收注入期间处于暂停）→ 用户手动点了发送 = 明确要双向，直接放开这一条，不另起连接
+        if (txRun && !txManual) {
+            txManual = true
+            L.i("传音：用户手动点发送 → 当前自动连接的发送改为手动（接收注入时将双向：取真麦，会开本机麦）")
+            upd { it.copy(txHold = false) }
+            return
+        }
         launchTx(listOf(TxTarget(host.trim(), port, label, code.filter(Char::isDigit), devId)), auto = false)
     }
 
@@ -576,13 +613,19 @@ object LinkHub {
             if (first.host.isEmpty()) { upd { it.copy(txStatus = tr("请先选择设备或输入对方 IP"), txError = true) }; return }
             val p = proto
             if (p == PROTO_MM && first.code.length != 6) { upd { it.copy(txStatus = tr("请输入接收端显示的 6 位配对码"), txError = true) }; return }
-            txRun = true; micYield = false
-            upd { it.copy(txOn = true, txConnected = false, txPhase = 1, txError = false, txTarget = first.label.ifEmpty { "${first.host}:${first.port}" },
+            txRun = true; micYield = false; txManual = !auto
+            upd { it.copy(txHold = false, biDir = false, txOn = true, txConnected = false, txPhase = 1, txError = false, txTarget = first.label.ifEmpty { "${first.host}:${first.port}" },
                 txStatus = tr("正在连接 {0}…", first.label.ifEmpty { "${first.host}:${first.port}" }), txPackets = 0, txKbps = 0, txRtt = -1, txPeerLoss = -1f, txPeerLatency = -1, txTransport = "") }
             serviceSync()
             txThread = Thread({ txSupervisor(c, cands, p, auto) }, "link-tx").apply { start() }
         }
     }
+
+    /** 当前发送是不是用户手动发起的（点设备 / 扫码 / 手填，或自动连接后用户又手动点了发送）；自动连接发起的为 false */
+    @Volatile private var txManual = false
+    /** 当前「接收」会话对端的设备 ID（自有协议握手后才有；没有接收会话为空） */
+    @Volatile private var rxPeerId = ""
+    private fun sameDev(a: String, b: String) = a.isNotEmpty() && b.isNotEmpty() && (a.startsWith(b) || b.startsWith(a))
 
     fun stopSend() {
         userStoppedTx = true
@@ -649,9 +692,9 @@ object LinkHub {
             L.e("传音：发送", t)
         } finally {
             client?.close(endMsg); client = null
-            txRun = false; micYield = false
+            txRun = false; micYield = false; txManual = false
             L.i("传音：发送结束（$endMsg）")
-            upd { it.copy(txOn = false, txConnected = false, txPhase = 0, txError = err, txStatus = endMsg) }
+            upd { it.copy(txHold = false, biDir = false, txOn = false, txConnected = false, txPhase = 0, txError = err, txStatus = endMsg) }
             serviceSync()
         }
     }
@@ -735,7 +778,11 @@ object LinkHub {
                 //  - 自己的变声在运行 → 取注入前输出（tap，对方听到的就是变声后的声音）；
                 //  - 都没开 → App 自己录原始麦克风（mic）。
                 val rxLive = linkRxActive
-                val want = when { rxLive && MicInjector.liveOn -> "tapmic"; MicInjector.liveOn && !rxLive -> "tap"; else -> "" }
+                // phone15：接收注入中、而这条发送是自动连接发起的 → 暂停（hold）：不取真麦、不开 App 麦，只发空帧保活（同一连接双向的回传还要靠这条连接）
+                val hold = rxLive && !txManual
+                val want = when { hold -> "hold"; rxLive && MicInjector.liveOn -> "tapmic"; MicInjector.liveOn && !rxLive -> "tap"; else -> "" }
+                val bi = rxLive && !hold && src == "tapmic"
+                if (bi != _state.value.biDir) upd { it.copy(biDir = bi) }
                 if (want != lastWant) { lastWant = want; tapMiss = 0 }
                 if (want.isNotEmpty() && src != want && tapMiss == 0) {
                     rec?.let { runCatching { it.stop() }; it.release() }; rec = null
@@ -748,6 +795,21 @@ object LinkHub {
                     } else if (++tapMiss == 1) L.w("传音：注入服务不支持取点（版本不一致？），改用原始麦克风")
                 }
                 if (want != src && (src == "tap" || src == "tapmic")) { MicInjector.linkTap(false); MicInjector.linkTapMic(false); tapOn = false; src = "" }
+                if (want == "hold") {
+                    if (src != "hold") {
+                        rec?.let { runCatching { it.stop() }; it.release() }; rec = null
+                        src = "hold"
+                        upd { it.copy(txHold = true, txSource = tr("已暂停：正在接收注入，自动连接不开本机麦（手动点发送可改为双向）")) }
+                        L.i("传音：发送暂停（接收注入中，这条发送是自动连接发起的：不开本机麦，避免系统静音目标 App；用户手动点发送才双向）")
+                    }
+                    cl.send(buf, 0, 0)
+                    Thread.sleep(20)
+                    continue
+                } else if (src == "hold") {
+                    src = ""
+                    upd { it.copy(txHold = false) }
+                    L.i("传音：发送恢复（${if (rxLive) "用户手动点了发送，改为双向" else "接收注入已结束"}）")
+                }
                 if (src == "tap" || src == "tapmic") {
                     val p = MicInjector.linkPull(SR / 2)
                     if (p == null) { src = ""; tapOn = false; continue }
@@ -915,6 +977,7 @@ object LinkHub {
         val old = _state.value.saved.firstOrNull { it.id == ses.peerId }
         val ip = ses.peerIp.hostAddress ?: ""
         val d = upsertSaved(ses.peerId, ses.peerName, ip, MmLink.DEFAULT_PORT, "", PROTO_MM, ROLE_SENDER, ses.peerPlatform != "windows")
+        rxPeerId = ses.peerId
         if (old != null) L.i("传音：自动连接 已知设备「${d.label}」（ID ${ses.peerId.take(8)}）连入本机，地址 $ip${if (old.host != ip && old.host.isNotEmpty()) "（上次 ${old.host}）" else ""}")
         return d.label
     }
@@ -923,7 +986,7 @@ object LinkHub {
     fun stopReceive(user: Boolean = true) {
         if (user) { setRxWanted(false); rxRetryGen++ }
         if (!rxRun) return
-        rxRun = false
+        rxRun = false; rxPeerId = ""
         unregisterNsd()
         server?.stop(); server = null
         stopInject(tr("接收已关闭"))
@@ -963,6 +1026,7 @@ object LinkHub {
     }
 
     private fun onRxPeer(peer: String?, why: String) {
+        if (peer == null) rxPeerId = ""
         if (peer != null) {
             upd { it.copy(rxPeer = peer, rxStatus = tr("已连接 {0}，等待音频…", peer)) }
         } else {

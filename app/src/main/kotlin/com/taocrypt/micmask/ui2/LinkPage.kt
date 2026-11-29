@@ -398,7 +398,9 @@ private fun LinkRecvCard(st: UiState) {
                 else StatusLine(1, tr("等待发送端连接…"), detail = ls.rxStatus.takeIf { it.isNotEmpty() && !it.startsWith(tr("等待发送端连接…")) } ?: "")
             } else if (ls.rxStatus.isNotEmpty() && ls.rxStatus != tr("已关闭")) StatusLine(3, ls.rxStatus)
             if (ls.rxOn && st.liveOn && !ls.rxInjecting) Text(tr("变声正在运行：接收的声音改为外放（停止变声后自动改回注入）"), fontSize = 14.sp, color = primary)
-            if (ls.rxOn && ls.txOn) Text(tr("同时在发送：接收注入时发送取的是真麦，不会把收到的声音发回去；外放播放时请戴耳机，否则对方会听到回声"), fontSize = 13.sp, color = summary)
+            if (ls.rxOn && ls.txOn && ls.biDir) Text(tr("双向会开本机麦，部分 App 可能被系统静音"), fontSize = 14.sp, color = primary)
+            if (ls.rxOn && ls.txOn && ls.txHold) Text(tr("自动连接的发送已暂停（接收注入时不开本机麦）；需要双向请手动点一下发送的设备"), fontSize = 13.sp, color = summary)
+            else if (ls.rxOn && ls.txOn) Text(tr("同时在发送：接收注入时发送取的是真麦，不会把收到的声音发回去；外放播放时请戴耳机，否则对方会听到回声"), fontSize = 13.sp, color = summary)
 
             if (mm) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 SectionLabel(tr("配对码"))
@@ -495,14 +497,7 @@ private fun LinkAdvanced() {
     }
 }
 
-/** 设备名称（设置页与传音页共用）：用于 mDNS 广播与握手显示 */
-@Composable
-internal fun LinkDeviceNamePref() {
-    val ls by LinkHub.state.collectAsStateWithLifecycle()
-    var show by remember { mutableStateOf(false) }
-    ArrowPreference(title = tr("设备名称"), summary = tr("{0}（传音时对方看到的名字）", ls.name), onClick = { show = true })
-    if (show) DeviceNameDialog { show = false }
-}
+/* phone15：设置 › 其他 › 设备名称 入口已删除，改名只在传音页「高级 › 本机名称」（同一个对话框，功能不变） */
 
 @Composable
 private fun DeviceNameDialog(onDismiss: () -> Unit) {

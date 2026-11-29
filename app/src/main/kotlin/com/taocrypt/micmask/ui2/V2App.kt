@@ -139,6 +139,7 @@ import top.yukonga.miuix.kmp.icon.extended.Mic
 import top.yukonga.miuix.kmp.icon.extended.Music
 import top.yukonga.miuix.kmp.icon.extended.Pause
 import top.yukonga.miuix.kmp.icon.extended.Play
+import top.yukonga.miuix.kmp.icon.extended.Share
 import top.yukonga.miuix.kmp.icon.extended.Refresh
 import top.yukonga.miuix.kmp.icon.extended.Settings
 import top.yukonga.miuix.kmp.icon.extended.Tune
@@ -1010,6 +1011,7 @@ private fun ImportRow(vm: MainViewModel, st: UiState) {
 private fun VoiceItem(vm: MainViewModel, st: UiState, v: String, handle: Modifier = Modifier) {
     var renaming by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
     val sel = v == st.liveVoice
     val primary = MiuixTheme.colorScheme.primary
     Card(Modifier.fillMaxWidth().padding(PagePad).padding(bottom = 8.dp), onClick = { vm.setLiveVoice(v) },
@@ -1036,9 +1038,11 @@ private fun VoiceItem(vm: MainViewModel, st: UiState, v: String, handle: Modifie
             Text(if (pinned) tr("取消置顶") else tr("置顶"), Modifier.clip(RoundedCornerShape(8.dp)).clickable { vm.togglePinVoice(v) }
                 .padding(horizontal = 6.dp, vertical = 6.dp), fontSize = 13.sp, color = primary)
             IconButton(onClick = { renaming = true }) { Icon(MiuixIcons.Edit, tr("编辑")) }
+            IconButton(onClick = { exporting = true }) { Icon(MiuixIcons.Share, tr("导出")) }
             IconButton(onClick = { deleting = true }) { Icon(MiuixIcons.Delete, tr("删除")) }
         }
     }
+    if (exporting) VoiceExportDialog(vm, v) { exporting = false }
     if (renaming) {
         var text by remember(v) { mutableStateOf(vm.voiceLabel(v)) }
         WindowDialog(show = true, title = tr("编辑音色名称"), onDismissRequest = { renaming = false }) {
@@ -1059,6 +1063,45 @@ private fun VoiceItem(vm: MainViewModel, st: UiState, v: String, handle: Modifie
                 TextButton(tr("取消"), onClick = { deleting = false }, modifier = Modifier.weight(1f))
                 TextButton(tr("删除"), onClick = { vm.deleteVoice(v); deleting = false }, modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.textButtonColorsPrimary())
+            }
+        }
+    }
+}
+
+/**
+ * 导出音色（phone15）：存成「导入模型」能直接导入的 zip（SAF 保存或系统分享）。
+ * 导出前提示版权；可选带上基础模型（HuBERT / RMVPE）。QNN 库与本机缓存不打包（见 MainViewModel.voiceExportFiles）。
+ */
+@Composable
+private fun VoiceExportDialog(vm: MainViewModel, v: String, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var withBase by remember { mutableStateOf(false) }
+    val mb = remember(withBase) { vm.voiceExportBytes(v, withBase) / 1048576f }
+    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) vm.exportVoiceTo(v, uri, withBase)
+    }
+    WindowDialog(show = true, title = tr("导出音色"),
+        summary = tr("请勿传播未经授权的角色/真人音色。导出的 zip 可在另一台手机「导入模型」直接导入（含显示名与检索索引），本机测速与 NPU 缓存不会打包。"),
+        onDismissRequest = onDismiss) {
+        Column {
+            Text(tr("「{0}」约 {1} MB", vm.voiceLabel(v), "%.1f".format(mb)), fontSize = 14.sp)
+            SwitchPreference(checked = withBase, onCheckedChange = { withBase = it }, title = tr("同时打包基础模型"),
+                summary = tr("HuBERT / RMVPE，约 210 MB；对方还没有基础模型时才需要"))
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(tr("保存到文件"), onClick = { onDismiss(); saver.launch(vm.voiceExportName(v)) }, modifier = Modifier.weight(1f))
+                TextButton(tr("分享"), onClick = {
+                    onDismiss()
+                    vm.exportVoiceForShare(v, withBase) { f ->
+                        if (f != null) runCatching {
+                            val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
+                            val send = Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM, uri)
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            send.clipData = android.content.ClipData.newRawUri(f.name, uri)
+                            ctx.startActivity(Intent.createChooser(send, tr("分享音色")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                        }.onFailure { com.taocrypt.micmask.L.w("导出音色：唤起分享失败 ${it.message}") }
+                    }
+                }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
             }
         }
     }
@@ -1620,9 +1663,22 @@ private fun LazyListScope.settingsPage(vm: MainViewModel, st: UiState, open: (St
             if (!auto) ArrowPreference(title = tr("目标应用"), summary = if (st.liveOn) tr("变声中不可修改，先关闭变声") else if (n == 0) tr("未选择，只做本机试听") else tr("已选 {0} 个应用", n),
                 enabled = !st.liveOn, onClick = { if (st.liveOn) vm.toast(tr("请先关闭变声，再修改目标应用")) else open("whitelist") })
             var mic by remember(vm.aiResetGen.intValue) { mutableIntStateOf(vm.aiMic()) }
-            WindowDropdownPreference(items = listOf(tr("自动"), tr("机身麦"), tr("耳机麦")), selectedIndex = mic, title = tr("输入通道"),
-                summary = when (mic) { 1 -> tr("始终使用机身麦克风"); 2 -> tr("使用耳机麦克风，未连接时用机身"); else -> tr("连接耳机时自动使用耳机麦克风") },
-                onSelectedIndexChange = { mic = it; vm.setAiMic(it) })
+            val micCtx = LocalContext.current
+            // phone15：「蓝牙耳机」需要 BLUETOOTH_CONNECT（API 31+）：选择时申请，拒绝就不切换
+            val btPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                if (ok) { mic = 3; vm.setAiMic(3) }
+                else android.widget.Toast.makeText(micCtx, tr("没有蓝牙权限，无法使用蓝牙耳机麦克风"), android.widget.Toast.LENGTH_LONG).show()
+            }
+            WindowDropdownPreference(items = listOf(tr("自动"), tr("机身麦"), tr("耳机麦"), tr("蓝牙耳机")), selectedIndex = mic, title = tr("输入通道"),
+                summary = when (mic) {
+                    1 -> tr("始终使用机身麦克风"); 2 -> tr("使用耳机麦克风，未连接时用机身")
+                    3 -> tr("使用蓝牙耳机麦克风（通话音质，约 16 kHz），断开时自动回退") + vm.btInputNames().let { if (it.isEmpty()) tr("（当前未连接）") else "（$it）" }
+                    else -> tr("连接耳机时自动使用耳机麦克风")
+                },
+                onSelectedIndexChange = {
+                    if (it == 3 && !vm.btConnectGranted()) btPerm.launch(android.Manifest.permission.BLUETOOTH_CONNECT)
+                    else { mic = it; vm.setAiMic(it) }
+                })
             SwitchPreference(checked = st.liveAec, onCheckedChange = { if (it != st.liveAec) vm.toggleLiveAecAnywhere() }, title = tr("降噪模式"),
                 summary = (if (st.liveAec) tr("已开：回声消除 + 降噪") else tr("已关：原始麦克风，音质优先")) + if (st.liveOn) tr("（切换会重启变声）") else "")
             var aecOn by remember { mutableStateOf(vm.aecMode() != 0) }
@@ -1668,7 +1724,6 @@ private fun LazyListScope.settingsPage(vm: MainViewModel, st: UiState, open: (St
     item {
         Card(Modifier.fillMaxWidth().padding(PagePad)) {
             ArrowPreference(title = tr("外观"), summary = tr("深浅色、莫奈取色、液态玻璃"), onClick = { open("theme") })
-            LinkDeviceNamePref()
             ArrowPreference(title = tr("日志"), summary = tr("查看、筛选、导出日志"), onClick = { open("logs") })
             ArrowPreference(title = tr("音频还原"), summary = tr("应用没声音时点这里还原"), onClick = { vm.repairAudio() })
             ArrowPreference(title = tr("使用教程"), summary = tr("安装、模式、AI 变声与常见问题"), onClick = { open("manual") })

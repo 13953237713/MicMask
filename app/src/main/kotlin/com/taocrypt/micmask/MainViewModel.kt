@@ -269,6 +269,8 @@ const val GAIN_MAX = 18f
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
+        /** phone15：音色导出包里的说明文件名 */
+        const val VOICE_MANIFEST = "micmask-voice.json"
         /** 文件变声最长时长（秒）：整段推理内存随时长涨，超了解码前就拦 */
         const val MAX_FILE_SEC = 600
         /** 结果历史保留条数（App 内副本，LRU） */
@@ -511,13 +513,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * 只认 ModelStore 里的四个文件名，写到内部私有目录（先写 .part 再改名）。
      */
     private var compat = 0
+    private val importAliases = java.util.concurrent.ConcurrentHashMap<String, String>()
     private var compatErr: String? = null
     private var pthOk = 0
     private var idxOk = 0
     fun importModelFiles(uris: List<Uri>) {
         if (uris.isEmpty() || _state.value.importing) return
         val known0 = (ModelStore.required + ModelStore.optional).toSet()
-        val known = object : AbstractSet<String>() { override val size get() = known0.size; override fun iterator() = known0.iterator(); override fun contains(element: String) = element in known0 || ModelStore.VOICE_RE.matches(element) }
+        // phone15：音色的检索索引（<音色>_stream_index.bin）也认，导出包里带着它（以前只能经 .index 转换得到）
+        val known = object : AbstractSet<String>() { override val size get() = known0.size; override fun iterator() = known0.iterator(); override fun contains(element: String) = element in known0 || ModelStore.VOICE_RE.matches(element) || ModelStore.INDEX_RE.matches(element) }
         // 浏览器/网盘重复下载会把文件改名成「hubert_dyn8 (1).onnx」「rmvpe_q8-1.onnx」等，按基础文件名认回来
         val dupSuffix = Regex("""(?:\s*[（(]\d{1,3}[)）]|[-_ ]\d{1,3}|\s+copy)$""", RegexOption.IGNORE_CASE)
         fun canon(name: String): String {
@@ -535,7 +539,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching {
                     val dir = ModelStore.internalDir(ctx).also { it.mkdirs() }
                     var n = 0
-                    compat = 0; compatErr = null; pthOk = 0; idxOk = 0
+                    compat = 0; compatErr = null; pthOk = 0; idxOk = 0; importAliases.clear()
                     val pthVids = ArrayList<String>(); val indexUris = ArrayList<Pair<Uri, String>>(); var pthTried = 0
                     fun save(name: String, input: java.io.InputStream) {
                         _state.value = _state.value.copy(importName = name)
@@ -557,7 +561,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                     while (true) {
                                         val e = z.nextEntry ?: break
                                         val en = canon(e.name.substringAfterLast('/'))
-                                        if (!e.isDirectory && en in known) save(en, z)
+                                        if (!e.isDirectory && en == VOICE_MANIFEST) {
+                                            // phone15：音色导出包的说明文件 → 记下显示名，导入完套上（本机已起过名的不覆盖）
+                                            runCatching {
+                                                val j = org.json.JSONObject(String(z.readBytes().let { b -> if (b.size > 65536) b.copyOf(65536) else b }, Charsets.UTF_8))
+                                                val vid = j.optString("voice"); val nm = j.optString("name")
+                                                if (vid.isNotBlank() && nm.isNotBlank()) importAliases[vid] = nm
+                                            }
+                                        } else if (!e.isDirectory && en in known) save(en, z)
                                     }
                                 }
                             }
@@ -602,6 +613,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             _state.value = _state.value.copy(importing = false, importName = "")
+            for ((vid, nm) in importAliases) if (vid in ModelStore.voices(ctx) && ctx.getSharedPreferences("live", 0).getString("alias_$vid", null).isNullOrBlank()) {
+                ModelStore.setVoiceAlias(ctx, vid, nm); L.i("导入：音色 $vid 显示名 → $nm（来自导出包）")
+            }
 
             refreshModels()
             if (result.isSuccess && baseMissing()) { L.w("导入后仍缺基础模型（HuBERT/RMVPE），提示添加官方仓库"); _state.value = _state.value.copy(baseMissDialog = true) }
@@ -1462,14 +1476,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.liveOn && _state.value.liveMode == 0) commitAiTune()
         else if (_state.value.liveOn) Thread { com.taocrypt.micmask.inject.MicInjector.pushTune() }.start()
     }
-    /** 输入麦克风 0=自动 1=机身麦 2=耳机麦；下次开始变声生效 */
-    fun aiMic(): Int = prefs.getInt("ai_mic", 0)
+    /** 输入麦克风 0=自动 1=机身麦 2=耳机麦 3=蓝牙耳机（phone15）；变声中改了即推给 shell（每 1 s 重选时生效） */
+    fun aiMic(): Int = prefs.getInt("ai_mic", 0).coerceIn(0, 3)
     fun setAiMic(v: Int) {
-        val n = v.coerceIn(0, 2)
+        val n = v.coerceIn(0, 3)
         prefs.edit().putInt("ai_mic", n).apply()
         com.taocrypt.micmask.inject.MicInjector.tuneMic = n
-        L.i("输入麦克风 → ${listOf("自动", "机身麦", "耳机麦")[n]}")
+        L.i("输入麦克风 → ${listOf("自动", "机身麦", "耳机麦", "蓝牙耳机")[n]}" + if (n == 3) "（已连接的蓝牙耳机麦：${btInputNames().ifEmpty { "无" }}）" else "")
+        if (_state.value.liveOn) Thread { com.taocrypt.micmask.inject.MicInjector.pushTune() }.start()
     }
+    /** 当前能看到的蓝牙耳机输入（SCO / LE Audio），给设置页提示用 */
+    fun btInputNames(): String = runCatching {
+        val am = ctx.getSystemService(android.media.AudioManager::class.java)
+        am.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS).filter { it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == 26 }
+            .joinToString("、") { it.productName.toString().ifBlank { if (it.type == 26) "LE Audio" else "SCO" } }
+    }.getOrDefault("")
+    fun btConnectGranted(): Boolean = android.os.Build.VERSION.SDK_INT < 31 ||
+        ctx.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED
     fun aiPin(): Boolean = prefs.getBoolean("ai_pin", true)
     fun setAiPin(on: Boolean) {
         prefs.edit().putBoolean("ai_pin", on).apply()
@@ -1811,9 +1834,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val r = raw.substringBefore('§')
             L.i("UI 性能测试结果：$raw")
             var applied = ""
-            raw.substringAfter('§', "").split(';').takeIf { it.size == 2 && !r.startsWith("失败") }?.let { (kind, hub) ->
-                val v = when (kind) { "NEON" -> 2; "NPU" -> 3; else -> 1 }
-                prefs.edit().putString("ai_vocoder", when (v) { 2 -> "neon16"; 3 -> "npu"; else -> "ort" }).putBoolean("ai_hubert_npu", hub == "1").apply()
+            raw.substringAfter('§', "").split(';').takeIf { it.size >= 2 && !r.startsWith("失败") }?.let { parts ->
+                val kind = parts[0]; val hub = parts[1]
+                // phone15：NPU/NEON 是「试跑出错」才落到 ORT 时，不把 ORT 钉成设置，留「自动」（每次开变声重新测速选最快，出错的那次不影响下次）
+                val trialFailed = parts.getOrNull(2) == "fail" && kind == "ORT"
+                val v = when (kind) { "NEON" -> 2; "NPU" -> 3; else -> if (trialFailed) 0 else 1 }
+                if (trialFailed) L.w("UI 性能测试：拆分声码器试跑出错，声码器保持「自动」而不是钉成 ORT 整图")
+                prefs.edit().putString("ai_vocoder", when (v) { 2 -> "neon16"; 3 -> "npu"; 0 -> "auto"; else -> "ort" }).putBoolean("ai_hubert_npu", hub == "1").apply()
                 setAiTune(tier = 0)
                 inj.tuneVoc = aiTuneVoc(); commitAiTune()
                 // 线程寻优：在已选声码器下试几组「特征/合成」线程，取两段较慢者最小、其次总和最小的一组
@@ -1833,7 +1860,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 setAiTune(feat = best.first, syn = best.second)
                 prefs.edit().putInt("ai_feat_th", best.first).putInt("ai_syn_th", best.second).apply()
                 syncTune(); commitAiTune()
-                applied = tr("已自动采用：档位自动 · 声码器 {0} · HuBERT {1} · 线程 {2}/{3}", kind, if (hub == "1") "NPU" else "CPU", best.first, best.second)
+                applied = tr("已自动采用：档位自动 · 声码器 {0} · HuBERT {1} · 线程 {2}/{3}", if (trialFailed) tr("自动（NPU 试跑出错，未固定为 ORT）") else kind, if (hub == "1") "NPU" else "CPU", best.first, best.second)
                 L.i("UI 性能测试：$applied")
             }
             if (!r.startsWith("失败")) ctx.getSharedPreferences("live", 0).edit().putString("bench_" + _state.value.liveVoice, r).apply()
@@ -2047,6 +2074,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun renameVoice(v: String, alias: String) {
         ModelStore.setVoiceAlias(ctx, v, alias)
         refreshVoices()
+    }
+
+    // ---------------------------------------------------------------- 音色导出（phone15）
+    /**
+     * 导出包 = 「导入模型」能直接吃的 zip：音色的流式合成器（<音色>_stream[_b50]_<qdq|fp32|d8|compat>.onnx）、
+     * 检索索引（<音色>_stream_index.bin）、说明文件 micmask-voice.json（显示名、文件清单、导出版本）。
+     * 可选带上基础模型（HuBERT / RMVPE，导入方没有时才需要）。
+     * 本机生成的缓存（QNN 上下文 *.ctx.onnx、NEON 拆分前半图 *.pre.onnx、ORT 优化缓存 *.ort、测速结果）和 QNN 运行库一律不打包：
+     * 文件名只按 VOICE_RE / INDEX_RE 精确匹配，另外再按关键字兜底排除。
+     */
+    fun voiceExportFiles(v: String, withBase: Boolean): List<File> {
+        val bad = Regex("(?i)(qnn|htp|\\.ctx\\.|\\.pre\\.onnx$|\\.ort$|\\.so$|\\.part$|libQnn|cdsp)")
+        val fs = ModelStore.voiceFiles(ctx, v).filter { it.length() > 1024 && !bad.containsMatchIn(it.name) }
+            .distinctBy { it.name }.sortedBy { it.name }
+        val base = if (withBase) listOf(ModelStore.HUBERT, ModelStore.RMVPE).mapNotNull { ModelStore.locate(ctx, it) } else emptyList()
+        return fs + base
+    }
+    fun voiceExportBytes(v: String, withBase: Boolean): Long = voiceExportFiles(v, withBase).sumOf { it.length() }
+    fun voiceExportName(v: String): String {
+        val n = voiceLabel(v).replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().take(40).ifEmpty { v }
+        return "MicMask-voice-$n.zip"
+    }
+    private fun writeVoiceZip(os: java.io.OutputStream, v: String, withBase: Boolean): Int {
+        val files = voiceExportFiles(v, withBase)
+        if (files.none { ModelStore.VOICE_RE.matches(it.name) }) throw IllegalStateException(tr("这个音色没有可导出的模型文件"))
+        java.util.zip.ZipOutputStream(os.buffered(1 shl 20)).use { z ->
+            z.setLevel(java.util.zip.Deflater.BEST_SPEED)
+            val man = org.json.JSONObject()
+                .put("format", 1).put("voice", v).put("name", voiceLabel(v))
+                .put("app", BuildConfig.VERSION_NAME).put("exportedAt", System.currentTimeMillis())
+                .put("files", org.json.JSONArray(files.map { org.json.JSONObject().put("name", it.name).put("size", it.length()) }))
+                .put("note", "MicMask 音色导出包：在 MicMask「AI 变声 › 导入模型」选择本 zip 即可导入。请勿传播未经授权的角色/真人音色。")
+            z.putNextEntry(java.util.zip.ZipEntry(VOICE_MANIFEST)); z.write(man.toString(2).toByteArray(Charsets.UTF_8)); z.closeEntry()
+            for (f in files) {
+                z.putNextEntry(java.util.zip.ZipEntry(f.name).apply { time = f.lastModified() })
+                f.inputStream().use { it.copyTo(z, 1 shl 20) }
+                z.closeEntry()
+            }
+        }
+        return files.size
+    }
+    /** 导出到用户用系统文件选择器（SAF）选的位置 */
+    fun exportVoiceTo(v: String, uri: Uri, withBase: Boolean) {
+        _state.value = _state.value.copy(toast = tr("正在导出 {0}…", voiceLabel(v)))
+        viewModelScope.launch(Dispatchers.IO) {
+            val r = runCatching { ctx.contentResolver.openOutputStream(uri, "w")!!.use { writeVoiceZip(it, v, withBase) } }
+            r.onSuccess { L.i("UI 导出音色 $v → $uri（$it 个文件，基础模型=${withBase}）") }.onFailure { L.e("导出音色 $v 失败", it) }
+            _state.value = _state.value.copy(toast = r.fold({ tr("已导出 {0}（{1} 个文件）", voiceLabel(v), it) }, { tr("导出失败：{0}", it.message) }))
+        }
+    }
+    /** 导出到 cache/voiceshare/ 后交给系统分享（FileProvider）；回调在主线程，失败为 null */
+    fun exportVoiceForShare(v: String, withBase: Boolean, done: (File?) -> Unit) {
+        _state.value = _state.value.copy(toast = tr("正在打包 {0}…", voiceLabel(v)))
+        viewModelScope.launch(Dispatchers.IO) {
+            val r = runCatching {
+                val dir = File(ctx.cacheDir, "voiceshare").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
+                val f = File(dir, voiceExportName(v))
+                f.outputStream().use { writeVoiceZip(it, v, withBase) }
+                L.i("UI 导出音色 $v 用于分享：${f.name} ${f.length() shr 20}MB（基础模型=${withBase}）")
+                f
+            }.onFailure { L.e("导出音色 $v 失败", it) }
+            r.exceptionOrNull()?.let { e -> _state.value = _state.value.copy(toast = tr("导出失败：{0}", e.message)) }
+            kotlinx.coroutines.withContext(Dispatchers.Main) { done(r.getOrNull()) }
+        }
     }
 
     /** 删除文件变声模型（合成器 + 检索索引）；先释放内存里的引擎 */
