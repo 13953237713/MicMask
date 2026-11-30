@@ -41,6 +41,7 @@ object MmLink {
     const val M_BYE = 0x24
     const val M_AUDIO = 0x25         // 音频走 TCP（USB/adb reverse 或 UDP 不通时）
     const val M_UDP_OK = 0x26
+    const val M_VC = 0x27            // 推理节点状态（第 5 轮）：u8 状态 | u16 CPU% | u16 温度×10+1000 | u16 推理耗时 ms | u16 节点侧缓冲 ms | str8 音色
 
     // 错误码
     const val E_VERSION = 1
@@ -62,6 +63,17 @@ object MmLink {
      * 旧版不认识这一位（忽略未知位），照旧按发送方自己的偏好发，所以线格式与互通性不变。
      */
     const val CAP_PREF_RX = 16
+    /**
+     * 推理节点（第 5 轮，强机替弱机变声）：本端开着「为对方变声」，对方声明了 [CAP_VC_REQ] 时，把它发来的原声做 RVC 推理，
+     * 结果在同一条会话回传（本端意图里同时带 CAP_SEND），并每 2 s 发一次 [M_VC] 状态（负载 / 温度 / 推理耗时）。
+     */
+    const val CAP_VC_NODE = 32
+    /**
+     * 请对方代为变声：本端发的是原声，请对方把变声结果在同一条会话回传（本端意图里同时带 CAP_RECV）。
+     * 对方没声明 [CAP_VC_NODE]（旧版或没开「为对方变声」）时本端不发音频，避免原声被对方当成普通传音注入。
+     * 旧版忽略不认识的能力位与消息类型（v1 起就是），所以线格式与互通性不变。
+     */
+    const val CAP_VC_REQ = 64
 
     // UDP
     val UDP_MAGIC = byteArrayOf('M'.code.toByte(), 'A'.code.toByte())
@@ -143,6 +155,10 @@ data class MmCaps(val flags: Int, val preferCodec: Int, val opusBitrate: Int, va
     val opus get() = flags and MmLink.CAP_OPUS != 0
     /** 对方声明 preferCodec 也是它的接收偏好（新版恒置位） */
     val prefRx get() = flags and MmLink.CAP_PREF_RX != 0
+    /** 对方开着「为对方变声」（推理节点） */
+    val vcNode get() = flags and MmLink.CAP_VC_NODE != 0
+    /** 对方请求本端代为变声 */
+    val vcReq get() = flags and MmLink.CAP_VC_REQ != 0
     fun encode(): ByteArray = BOut().u8(MmLink.M_CAPS).u32(flags).u8(preferCodec).u32(opusBitrate).u16(frameSamples).toBytes()
     companion object {
         fun decode(i: BIn) = MmCaps(i.u32(), i.u8(), i.u32(), i.u16())
@@ -162,6 +178,25 @@ data class MmCaps(val flags: Int, val preferCodec: Int, val opusBitrate: Int, va
 data class MmStats(val rttMs: Int, val jitterMs: Float, val loss: Float, val bufMs: Int, val latencyMs: Int) {
     fun encode(): ByteArray = BOut().u8(MmLink.M_STATS).u16(rttMs.coerceIn(0, 65535)).f32(jitterMs).f32(loss).u16(bufMs.coerceIn(0, 65535)).u16(latencyMs.coerceIn(0, 65535)).toBytes()
     companion object { fun decode(i: BIn) = MmStats(i.u16(), i.f32(), i.f32(), i.u16(), i.u16()) }
+}
+
+/**
+ * 推理节点状态（第 5 轮，[MmLink.M_VC]，节点 → 请求方，约 2 s 一次）：
+ * [state] 见 [MmVcStat.OFF] 等；[cpuPct] 节点进程 CPU 占用（单核 = 100，可超过 100）；[tempDeci] 电池温度 ×10（°C，未知 = −1000 以下）；
+ * [inferMs] 最近推理一块的耗时（特征 + 合成，节点内部）；[bufMs] 节点回传缓冲水位；[voice] 当前音色名。
+ */
+data class MmVcStat(val state: Int, val cpuPct: Int, val tempDeci: Int, val inferMs: Int, val bufMs: Int, val voice: String, val thermal: Int = -1) {
+    fun encode(): ByteArray = BOut().u8(MmLink.M_VC).u8(state).u16(cpuPct.coerceIn(0, 65535)).u16((tempDeci + 1000).coerceIn(0, 65535)).u16(inferMs.coerceIn(0, 65535))
+        .u16(bufMs.coerceIn(0, 65535)).str8(voice).u8((thermal + 1).coerceIn(0, 255)).toBytes()
+    val tempC: Float? get() = if (tempDeci <= -1000) null else tempDeci / 10f
+    companion object {
+        const val OFF = 0; const val LOADING = 1; const val RUNNING = 2; const val FAILED = 3; const val BUSY = 4
+        fun decode(i: BIn): MmVcStat {
+            val st = i.u8(); val cpu = i.u16(); val t = i.u16() - 1000; val inf = i.u16(); val buf = i.u16(); val v = i.str8()
+            val th = if (i.left() > 0) i.u8() - 1 else -1
+            return MmVcStat(st, cpu, t, inf, buf, v, th)
+        }
+    }
 }
 
 /** 一帧音频（解密后） */
@@ -474,16 +509,59 @@ class MmBufTarget(private val udpMin: Int = 40, private val udpMax: Int = 120, p
 }
 
 /**
- * 漂移裁剪决策（推入式：手机注入路径在把 10 ms 帧推给注入服务前调用；[MmPlayout] 内部也用它）。
+ * 有声段的平滑丢 / 插（WSOLA 式单次拼接，第 5 轮）：在 [MIN_SHIFT, MAX_SHIFT]（5–15 ms）里找与当前位置最相似（归一化互相关最大）的偏移，
+ * 用 [OV]（5 ms）升余弦交叉淡化把两段接起来。偏移落在周期信号（音乐、元音）的整数个周期上，接缝几乎听不出来，也没有硬跳变。
+ *  - 丢：输出 x[p..p+OV) 淡出、x[p+d..p+d+OV) 淡入，然后从 x[p+d+OV] 接着放 → 少放 d 个样本；
+ *  - 插：d 取负（往回找），同样的拼接 → 多放 |d| 个样本（重复一段刚放过的声音）。
+ * 纯计算，无状态；单次搜索约 3 万次乘加（10 ms 帧里可忽略）。
+ */
+object MmStretch {
+    const val OV = 240
+    const val MIN_SHIFT = 240
+    const val MAX_SHIFT = 720
+
+    /** 归一化互相关 x[i0..i0+n) · x[j0..j0+n)（每 [step] 个取一个）；两段都几乎无声时返回 0 */
+    fun ncc(a: ShortArray, i0: Int, j0: Int, n: Int, step: Int = 1): Double {
+        var xy = 0.0; var xx = 0.0; var yy = 0.0
+        var k = 0
+        while (k < n) { val x = a[i0 + k].toDouble(); val y = a[j0 + k].toDouble(); xy += x * y; xx += x * x; yy += y * y; k += step }
+        val e = xx * yy
+        return if (e < 1e-3) 0.0 else xy / Math.sqrt(e)
+    }
+
+    /** [dMin, dMax] 里使 a[p..p+ov) 与 a[p+d..p+d+ov) 最相似的 d（先隔 2 粗搜，再 ±1 细化）。调用方保证下标不越界 */
+    fun bestShift(a: ShortArray, p: Int, dMin: Int, dMax: Int, ov: Int = OV): Int {
+        var best = dMin; var bs = -2.0
+        var d = dMin
+        while (d <= dMax) { val s = ncc(a, p, p + d, ov, 2); if (s > bs) { bs = s; best = d }; d += 2 }
+        var b2 = best; var s2 = -2.0
+        for (dd in maxOf(dMin, best - 1)..minOf(dMax, best + 1)) { val s = ncc(a, p, p + dd, ov, 1); if (s > s2) { s2 = s; b2 = dd } }
+        return b2
+    }
+
+    /** 升余弦淡入权重（第 k 个 / 共 n 个），两端不取 0 和 1，接缝两侧都连续 */
+    fun w(k: Int, n: Int): Float = (0.5 - 0.5 * Math.cos(Math.PI * (k + 0.5) / n)).toFloat()
+
+    /** dst[d0+k] = from[f0+k]·(1−w) + to[t0+k]·w，k < n（from / to / dst 可以是同一个数组，只要 from 段与 dst 段不重叠） */
+    fun xfade(from: ShortArray, f0: Int, to: ShortArray, t0: Int, dst: ShortArray, d0: Int, n: Int = OV) {
+        for (k in 0 until n) { val ww = w(k, n); dst[d0 + k] = (from[f0 + k] * (1 - ww) + to[t0 + k] * ww).toInt().coerceIn(-32768, 32767).toShort() }
+    }
+}
+
+/**
+ * 漂移裁剪决策（推入式：手机注入路径经 [MmDriftPush] 用它；[MmPlayout] 内部也用它）。
  *  - [report] 喂当前水位（毫秒）与时刻；每 [windowMs] 结算一次：
- *    窗口最低水位 > 目标 + [highMs]（持续超标，不是一次突发）→ 要丢 (最低水位 − 目标) / 2，每窗口最多 [maxDropMs]；
- *    窗口最高水位 < 目标 且 最低水位 < 目标 − [lowMs]（持续偏低）→ 要补 (目标 − 最低水位) / 2，至少 10 ms、每窗口最多 [maxDropMs]。
- *  - [decide] 对每一帧给出动作：在低能量帧上执行（丢掉这帧 / 先插一帧静音）；等了 [maxWaitFrames] 帧还找不到低能量帧，
- *    丢帧时做交叉淡化强制执行，补帧时插一帧由上一帧镜像衰减出来的 PLC 帧。
+ *    窗口最低水位 > 目标 + [highMs]（持续超标，不是一次突发）→ 要丢 偏差×3/4（10 ms 取整，至少 10 ms），每窗口最多 [maxDropMs]；
+ *    窗口最高水位 < 目标 且 最低水位 < 目标 − [lowMs]（持续偏低）→ 要补 偏差/2，至少 10 ms、每窗口最多 [maxDropMs]。
+ *  - [decide] 对每一帧给出动作：低能量帧上直接执行（整帧丢 / 插静音，[lastQuiet] = true）；
+ *    一直有声（音乐、连续说话）时最多等 [waitLimit] 帧（偏差越大等得越短：≥60 ms 1 帧、≥35 ms 4 帧、≥25 ms 10 帧，否则 [maxWaitFrames]），
+ *    然后在有声段执行（[lastQuiet] = false，计入 [forced]）：调用方用 [MmStretch] 做平滑拼接，不再整帧硬丢。
+ *  第 5 轮前的问题：有声段要等 150 帧（1.5 s）才强制丢 10 ms，连续音乐时最多 0.67 % 的追赶速度，1 % 漂移下缓冲涨到 ~390 ms。
+ *  现在每窗口（1 s）最多追 40 ms（4 %），±300 ppm 漂移只需每 30 s 左右动一次。
  * 单线程使用；时间由调用方给（单测可快进）。
  */
-class MmDriftCtl(@Volatile var targetMs: Int = 80, private val highMs: Int = 20, private val lowMs: Int = 30, private val windowMs: Int = 2000,
-                 private val maxDropMs: Int = 40, private val maxWaitFrames: Int = 150) {
+class MmDriftCtl(@Volatile var targetMs: Int = 80, private val highMs: Int = 10, private val lowMs: Int = 20, private val windowMs: Int = 1000,
+                 private val maxDropMs: Int = 40, private val maxWaitFrames: Int = 30) {
     companion object { const val KEEP = 0; const val DROP = -1; const val INSERT = 1 }
     private var winMin = Int.MAX_VALUE; private var winMax = Int.MIN_VALUE; private var winStart = -1L
     private var lowMin = Int.MAX_VALUE; private var lowStart = -1L
@@ -491,6 +569,10 @@ class MmDriftCtl(@Volatile var targetMs: Int = 80, private val highMs: Int = 20,
     @Volatile var lowWaterMs = -1; private set
     var dropMs = 0; private set
     var insertMs = 0; private set
+    /** 最近一次结算的偏差（毫秒，正 = 偏高，负 = 偏低；没有动作时 0） */
+    var excessMs = 0; private set
+    /** 最近一次返回 DROP / INSERT 的那一帧是低能量帧（true）还是有声帧（false，调用方要平滑拼接） */
+    var lastQuiet = true; private set
     private var waited = 0
     var dropped = 0L; private set
     var inserted = 0L; private set
@@ -504,31 +586,94 @@ class MmDriftCtl(@Volatile var targetMs: Int = 80, private val highMs: Int = 20,
         if (nowMs - lowStart >= 1000) { lowWaterMs = lowMin; lowMin = Int.MAX_VALUE; lowStart = nowMs }
         if (nowMs - winStart < windowMs) return
         val t = targetMs
-        if (winMin > t + highMs) { dropMs = ((winMin - t) / 2).coerceAtMost(maxDropMs) / 10 * 10; insertMs = 0 }
-        else if (winMax < t && winMin < t - lowMs && winMax > 0) { insertMs = ((t - winMin) / 2).coerceIn(10, maxDropMs) / 10 * 10; dropMs = 0 }
-        else { dropMs = 0; insertMs = 0 }
+        if (winMin > t + highMs) { excessMs = winMin - t; dropMs = (excessMs * 3 / 4 / 10 * 10).coerceIn(10, maxDropMs); insertMs = 0 }
+        else if (winMax < t && winMin < t - lowMs && winMax > 0) { excessMs = winMin - t; insertMs = ((t - winMin) / 2).coerceIn(10, maxDropMs) / 10 * 10; dropMs = 0 }
+        else { dropMs = 0; insertMs = 0; excessMs = 0 }
         winMin = Int.MAX_VALUE; winMax = Int.MIN_VALUE; winStart = nowMs
     }
 
     /** 清掉待执行的动作（断流、重新预缓冲时） */
-    fun reset() { dropMs = 0; insertMs = 0; waited = 0; winMin = Int.MAX_VALUE; winMax = Int.MIN_VALUE; winStart = -1L }
+    fun reset() { dropMs = 0; insertMs = 0; excessMs = 0; waited = 0; winMin = Int.MAX_VALUE; winMax = Int.MIN_VALUE; winStart = -1L }
 
-    /** 对即将送出的这一帧（10 ms）做决定：KEEP / DROP / INSERT（等太久后的强制执行计入 [forced]） */
+    /** 有声段最多等几帧再执行：偏差越大越短 */
+    fun waitLimit(): Int { val e = kotlin.math.abs(excessMs); return when { e >= 60 -> 1; e >= 35 -> 4; e >= 25 -> 10; else -> maxWaitFrames } }
+
+    /** 对即将送出的这一帧（10 ms）做决定：KEEP / DROP / INSERT；[lastQuiet] 说明这一帧是不是低能量帧 */
     fun decide(frame: ShortArray, off: Int = 0, n: Int = frame.size - off): Int {
         if (dropMs <= 0 && insertMs <= 0) { waited = 0; return KEEP }
         val q = MmDsp.quiet(frame, off, n)
-        val go = q || ++waited > maxWaitFrames
+        val go = q || ++waited > waitLimit()
         if (!go) return KEEP
         if (!q) forced++
+        lastQuiet = q
         waited = 0
         return if (dropMs > 0) { dropMs -= 10; dropped++; DROP } else { insertMs -= 10; inserted++; INSERT }
     }
 }
 
 /**
- * 拉取式播放缓冲（手机外放、可供电脑端使用）：网络线程 [write]，播放线程 [read]，线程安全。
- *  - 目标水位 [targetMs] 由上层按 [MmBufTarget] 设置（随抖动、TCP/UDP、断流自适应）；攒够目标才出声，出声时 2 ms 淡入；
- *  - 漂移：读之前按水位喂 [MmDriftCtl]，持续偏高就在低能量的 10 ms 段上丢掉（2 ms 交叉淡化接缝），持续偏低就在低能量处插 10 ms 静音；
+ * 推入式漂移执行器（手机注入路径：每收到 10 ms 帧调 [process]，输出交给注入服务）。动作来自 [ctl]：
+ *  - 低能量帧：丢 = 整帧不送；插 = 先送一帧静音（与以前相同）；
+ *  - 有声帧（音乐、连续说话）：丢 = 先扣下这一帧，下一帧来时把两帧（20 ms）用 [MmStretch] 拼成 20 ms − d（d = 5–15 ms）；
+ *    插 = 用上一帧已送出的 10 ms 往回找相似处拼接，这一帧变成 10 ms + d（d = 5–10 ms）。接缝连续，没有硬跳变。
+ * 实际丢 / 插的样本数记在 [droppedSamples] / [insertedSamples]。单线程使用。
+ */
+class MmDriftPush(val ctl: MmDriftCtl, private val frame: Int = MmLink.FRAME) {
+    private val prev = ShortArray(frame)
+    private var havePrev = false
+    private var held: ShortArray? = null
+    private val work = ShortArray(frame * 2)
+    var droppedSamples = 0L; private set
+    var insertedSamples = 0L; private set
+
+    fun reset() { held = null; havePrev = false; ctl.reset() }
+
+    private fun out(s: ShortArray, emit: (ShortArray) -> Unit) {
+        if (s.size >= frame) { System.arraycopy(s, s.size - frame, prev, 0, frame); havePrev = true }
+        else if (havePrev) { System.arraycopy(prev, s.size, prev, 0, frame - s.size); System.arraycopy(s, 0, prev, frame - s.size, s.size) }
+        if (s.isNotEmpty()) emit(s)
+    }
+
+    /** [f] 必须是 [frame] 个样本；[emit] 可能被调用 0–2 次，每次的长度不一定是 10 ms */
+    fun process(f: ShortArray, emit: (ShortArray) -> Unit) {
+        val h = held
+        if (h != null) {
+            held = null
+            System.arraycopy(h, 0, work, 0, frame); System.arraycopy(f, 0, work, frame, frame)
+            val maxD = minOf(MmStretch.MAX_SHIFT, 2 * frame - MmStretch.OV)
+            val d = MmStretch.bestShift(work, 0, MmStretch.MIN_SHIFT, maxD)
+            val o = ShortArray(2 * frame - d)
+            MmStretch.xfade(work, 0, work, d, o, 0)
+            System.arraycopy(work, d + MmStretch.OV, o, MmStretch.OV, 2 * frame - d - MmStretch.OV)
+            droppedSamples += d
+            out(o, emit); return
+        }
+        when (ctl.decide(f)) {
+            MmDriftCtl.DROP -> if (ctl.lastQuiet) droppedSamples += frame else held = f.copyOf()
+            MmDriftCtl.INSERT -> {
+                if (ctl.lastQuiet || !havePrev) { insertedSamples += frame; out(ShortArray(frame), emit); out(f, emit) }
+                else {
+                    System.arraycopy(prev, 0, work, 0, frame); System.arraycopy(f, 0, work, frame, frame)
+                    val dMax = minOf(MmStretch.MAX_SHIFT, frame)
+                    val d = MmStretch.bestShift(work, frame, -dMax, -MmStretch.MIN_SHIFT)   // d < 0
+                    // d < 0：输出 = xfade(work[frame..], work[frame+d..]) + work[frame+d+OV .. 2·frame)
+                    val o = ShortArray(frame - d)
+                    MmStretch.xfade(work, frame, work, frame + d, o, 0)
+                    System.arraycopy(work, frame + d + MmStretch.OV, o, MmStretch.OV, frame - d - MmStretch.OV)
+                    insertedSamples += -d
+                    out(o, emit)
+                }
+            }
+            else -> out(f, emit)
+        }
+    }
+}
+
+/**
+ * 拉取式播放缓冲（手机外放、电脑端接收）：网络线程 [write]，播放线程 [read]，线程安全。
+ *  - 目标水位 [targetMs] 由上层设置（手机按 [MmBufTarget]，电脑按自己的到达间隔规则）；攒够目标才出声，出声时 2 ms 淡入；
+ *  - 漂移：读之前按水位喂 [MmDriftCtl]。低能量段整帧丢（2 ms 交叉淡化接缝）/ 插静音；有声段（音乐）用 [MmStretch]
+ *    平滑丢 5–15 ms / 往回重复 5–15 ms（第 5 轮：连续音乐时缓冲不再涨到硬上限）；
  *  - 断流：已有的尾部之后用最后几毫秒「镜像衰减」补 10 ms（简单 PLC，避免硬切到 0 的爆音），然后静音并重新预缓冲；
  *  - 硬上限 [hardMs]：异常堆积时直接丢旧的回到目标。
  */
@@ -536,6 +681,8 @@ class MmPlayout(@Volatile var targetMs: Int = 80, private val hardMs: Int = 500,
     private val cap = sr                       // 1 秒环形缓冲
     private val buf = ShortArray(cap)
     private var r = 0; private var n = 0
+    /** 读指针之前还连续可用的已播放样本数（平滑插帧往回找相似段要用） */
+    private var hist = 0
     private var primed = false
     private val ms = sr / 1000
     private val fade = 2 * ms
@@ -545,24 +692,31 @@ class MmPlayout(@Volatile var targetMs: Int = 80, private val hardMs: Int = 500,
     private var clockRem = 0
     private val last = ShortArray(frame)
     private val tmp = ShortArray(frame)
+    private val work = ShortArray(MmStretch.MAX_SHIFT + MmStretch.OV)
     val drift = MmDriftCtl(targetMs)
     var underruns = 0L; private set
     var trimmedMs = 0L; private set
     var insertedMs = 0L; private set
     var plcFrames = 0L; private set
+    /** 有声段平滑拼接的次数（丢 + 插） */
+    var smoothOps = 0L; private set
+    private var trimRem = 0; private var insRem = 0
 
     @Synchronized fun size() = n
     @Synchronized fun sizeMs() = n / ms
     /** STATS.bufMs：最近 1 s 的最低水位（谷底）；还没有完整窗口时给瞬时值 */
     fun lowWaterMs(): Int = drift.lowWaterMs.takeIf { it >= 0 } ?: sizeMs()
-    @Synchronized fun clear() { r = 0; n = 0; primed = false; drift.reset() }
+    @Synchronized fun clear() { r = 0; n = 0; hist = 0; primed = false; drift.reset() }
 
     @Synchronized fun write(s: ShortArray, off: Int = 0, len: Int = s.size) {
         for (i in 0 until len) { buf[(r + n) % cap] = s[off + i]; if (n < cap) n++ else r = (r + 1) % cap }
-        if (n > hardMs * ms) { val drop = n - targetMs * ms; r = (r + drop) % cap; n -= drop; trimmedMs += drop / ms; needFadeIn = true }
+        if (n + hist > cap) hist = cap - n
+        if (n > hardMs * ms) { val drop = n - targetMs * ms; r = (r + drop) % cap; n -= drop; trimmedMs += drop / ms; needFadeIn = true; hist = 0 }
     }
 
     private fun peekQuiet(len: Int): Boolean { var p = 0; for (i in 0 until minOf(len, n)) { val a = kotlin.math.abs(buf[(r + i) % cap].toInt()); if (a > p) p = a }; return p < MmDsp.QUIET_PEAK }
+    private fun addTrim(s: Int) { trimRem += s; trimmedMs += trimRem / ms; trimRem %= ms }
+    private fun addIns(s: Int) { insRem += s; insertedMs += insRem / ms; insRem %= ms }
 
     /** 总是填满 [len]（不够的补 PLC / 静音），返回其中真实音频的样本数 */
     @Synchronized fun read(dst: ShortArray, len: Int): Int {
@@ -572,31 +726,45 @@ class MmPlayout(@Volatile var targetMs: Int = 80, private val hardMs: Int = 500,
         if (!primed && n >= target) { primed = true; needFadeIn = true; drift.reset() }
         if (!primed) { for (i in 0 until len) dst[i] = 0; return 0 }
         drift.report(n / ms, clockMs)
-        // 漂移：动作在低能量段执行（decide 用即将读出的这一段判断）
-        if (n >= len + frame + fade) {
+        val ov = MmStretch.OV; val mx = MmStretch.MAX_SHIFT
+        if (n >= len + mx + ov) {
             val m = minOf(frame, n); for (i in 0 until m) tmp[i] = buf[(r + i) % cap]
             when (drift.decide(tmp, 0, m)) {
-                MmDriftCtl.DROP -> {
+                MmDriftCtl.DROP -> if (drift.lastQuiet) {
                     val drop = frame
                     for (i in 0 until fade) { val a = buf[(r + i) % cap].toInt(); val b = buf[(r + drop + i) % cap].toInt(); buf[(r + drop + i) % cap] = ((a * (fade - i) + b * i) / fade).toShort() }
-                    r = (r + drop) % cap; n -= drop; trimmedMs += drop / ms
+                    r = (r + drop) % cap; n -= drop; addTrim(drop); hist = 0
+                } else {
+                    // 有声段：在 5–15 ms 里找最相似的偏移 d，交叉淡化后跳过 d 个样本
+                    for (i in 0 until mx + ov) work[i] = buf[(r + i) % cap]
+                    val d = MmStretch.bestShift(work, 0, MmStretch.MIN_SHIFT, mx)
+                    for (k in 0 until ov) { val ww = MmStretch.w(k, ov); buf[(r + d + k) % cap] = (work[k] * (1 - ww) + work[d + k] * ww).toInt().coerceIn(-32768, 32767).toShort() }
+                    r = (r + d) % cap; n -= d; addTrim(d); hist = 0; smoothOps++
                 }
                 MmDriftCtl.INSERT -> {
-                    // 插 len 个样本：低能量段直接给静音（两侧各 2 ms 渐变由前后音频本身很小保证），强制执行时给 PLC
-                    plc(dst, 0, len, if (peekQuiet(frame)) 0 else len)
-                    insertedMs += len / ms
-                    return len
+                    if (!drift.lastQuiet && hist >= mx && n + mx < cap) {
+                        // 有声段：往回 5–15 ms 找最相似的一段，交叉淡化后重复它（多放 |d| 个样本）
+                        for (i in 0 until mx + ov) work[i] = buf[(r - mx + i + cap) % cap]
+                        val d = MmStretch.bestShift(work, mx, -mx, -MmStretch.MIN_SHIFT)   // d < 0
+                        for (k in 0 until ov) { val ww = MmStretch.w(k, ov); buf[(r + d + k + cap) % cap] = (work[mx + k] * (1 - ww) + work[mx + d + k] * ww).toInt().coerceIn(-32768, 32767).toShort() }
+                        r = (r + d + cap) % cap; n -= d; hist += d; addIns(-d); smoothOps++
+                    } else {
+                        // 低能量段直接给静音（两侧各 2 ms 渐变由前后音频本身很小保证）；没有足够历史时给 PLC
+                        plc(dst, 0, len, if (peekQuiet(frame)) 0 else len)
+                        addIns(len)
+                        return len
+                    }
                 }
             }
         }
         val k = minOf(len, n)
         for (i in 0 until k) { dst[i] = buf[r]; r = (r + 1) % cap }
-        n -= k
+        n -= k; hist = minOf(hist + k, cap - n)
         if (needFadeIn && k > 0) { MmDsp.fadeIn(dst, 0, minOf(fade, k)); needFadeIn = false }
         if (k < len) {
             // 断流：尾部之后补一段 PLC（镜像衰减，最多 10 ms），其余静音；重新预缓冲
             plc(dst, k, len - k, minOf(len - k, frame))
-            primed = false; underruns++; needFadeIn = true; drift.reset()
+            primed = false; underruns++; needFadeIn = true; drift.reset(); hist = 0
         }
         if (len >= frame) System.arraycopy(dst, len - frame, last, 0, frame)
         return k

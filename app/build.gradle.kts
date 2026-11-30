@@ -101,6 +101,9 @@ android {
     if (bundleModels) {
         sourceSets["main"].assets.srcDir("${rootProject.projectDir}/model_assets")
     }
+    // 远程连接（Tailscale，实验，第 5 轮）：插件的 Kotlin 加载器 + 与传音协议的适配层（plugins/tailscale/kotlin，与电脑版共用同一份源码）；
+    // 插件库本身（.so）在线下载、不打包进 APK
+    sourceSets["main"].java.srcDir("${rootProject.projectDir}/plugins/tailscale/kotlin")
 }
 
 dependencies {

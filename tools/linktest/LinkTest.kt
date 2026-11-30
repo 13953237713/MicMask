@@ -350,11 +350,16 @@ fun testDriftCtl() {
     val loud = tone(480, 8000); val quiet = ShortArray(480)
     val r1 = d.decide(loud)
     val r2 = d.decide(quiet)
-    check("漂移：有声帧先不丢，低能量帧上丢", r1 == MmDriftCtl.KEEP && r2 == MmDriftCtl.DROP)
-    val d2 = MmDriftCtl(targetMs = 80, maxWaitFrames = 20)
+    check("漂移：有声帧先不丢，低能量帧上丢", r1 == MmDriftCtl.KEEP && r2 == MmDriftCtl.DROP && d.lastQuiet)
+    // 第 5 轮：一直有声时按偏差缩短等待（偏差 80 ms → 只等 1 帧），在有声段执行（调用方平滑拼接），每窗口最多 40 ms
+    val d2 = MmDriftCtl(targetMs = 80)
     t = 0; for (i in 0..200) { d2.report(160, t); t += 10 }
     var acts = 0; repeat(25) { if (d2.decide(loud) == MmDriftCtl.DROP) acts++ }
-    check("漂移：一直有声时等 maxWait 帧后强制执行", acts == 1 && d2.forced == 1L, "acts=$acts forced=${d2.forced}")
+    check("漂移：一直有声 + 偏差大 → 很快在有声段执行（25 帧内 4 次 = 40 ms）", acts == 4 && d2.forced == 4L && !d2.lastQuiet, "acts=$acts forced=${d2.forced}")
+    val d2b = MmDriftCtl(targetMs = 80)
+    t = 0; for (i in 0..200) { d2b.report(100, t); t += 10 }   // 偏差 20 ms → 等 maxWaitFrames（30）帧
+    var first = -1; for (i in 0 until 40) if (d2b.decide(loud) == MmDriftCtl.DROP && first < 0) first = i
+    check("漂移：偏差小时先等低能量帧（30 帧后才在有声段执行）", first == 30, "first=$first")
     val d3 = MmDriftCtl(targetMs = 80)
     t = 0; for (i in 0..200) { d3.report(30 + (i % 3) * 5, t); t += 10 }
     check("漂移：持续偏低 → 低能量处插帧", d3.insertMs > 0 && d3.decide(quiet) == MmDriftCtl.INSERT)
@@ -362,6 +367,94 @@ fun testDriftCtl() {
     t = 0; for (i in 0..200) { d4.report(if (i % 50 == 0) 300 else 85, t); t += 10 }
     check("漂移：偶发尖峰（谷底正常）不丢", d4.dropMs == 0 && d4.insertMs == 0)
     check("漂移：lowWaterMs = 1 s 谷底", d4.lowWaterMs == 85, "${d4.lowWaterMs}")
+    // MmStretch：周期信号上找到整数个周期的偏移
+    val per = tone(2000, 8000)   // 220 Hz，周期 218.18 样本
+    val sh = MmStretch.bestShift(per, 0, MmStretch.MIN_SHIFT, MmStretch.MAX_SHIFT)
+    val k = Math.round(sh / (48000 / 220.0)).toInt()
+    check("拼接：220 Hz 上偏移落在整数个周期（$sh ≈ $k × 218.2）", kotlin.math.abs(sh - k * 48000 / 220.0) < 2.0)
+}
+
+/** 「音乐」：五个音的和弦 + 慢速响度起伏（0.2–1.0），始终高于低能量门限 */
+private fun music(i: Long): Short {
+    val tt = i / 48000.0
+    val f = doubleArrayOf(196.0, 246.94, 293.66, 392.0, 523.25)
+    var v = 0.0; for ((j, x) in f.withIndex()) v += Math.sin(2 * Math.PI * x * tt + j)
+    return (1800 * v * (0.6 + 0.4 * Math.sin(2 * Math.PI * 0.3 * tt))).toInt().toShort()
+}
+private fun maxStep(s: ShortArray, n: Int = s.size): Int { var m = 0; for (i in 1 until n) m = maxOf(m, kotlin.math.abs(s[i] - s[i - 1])); return m }
+
+/**
+ * 第 5 轮：连续音乐（没有低能量段）+ 时钟漂移。拉取式（外放 / 电脑端）：
+ *  - ±300 ppm 跑 300 s、±1 % 跑 120 s（电脑端以前 104 ms 那个用例的强度），后半段平均水位 ≤ 目标 + 40、最高 ≤ 目标 + 70，不断流；
+ *  - 接缝：输出相邻样本最大跳变不超过原信号的 1.6 倍（没有爆音）。
+ */
+fun testMusicDrift() {
+    var natural = 0; run { val x = ShortArray(48000) { music(it.toLong()) }; natural = maxStep(x) }
+    for ((ppm, secs) in listOf(300 to 300, -300 to 300, 10_000 to 120, -10_000 to 120)) {
+        val p = MmPlayout(targetMs = 80)
+        var wAcc = 0.0; var wi = 0L
+        val out = ShortArray(480); val f = ShortArray(480)
+        var sum = 0L; var cnt = 0; var maxMs = 0; var worst = 0; var prevLast = 0; var started = false
+        val ticks = secs * 100
+        val rnd = java.util.Random(7)
+        var pending = 0
+        for (tick in 0 until ticks) {
+            wAcc += 480.0 * (1 + ppm / 1e6)
+            while (wAcc >= 480) { pending++; wAcc -= 480 }
+            // 网络：偶尔攒 2–3 帧一起到
+            if (rnd.nextInt(10) != 0 || pending > 2) { repeat(pending) { for (i in 0 until 480) f[i] = music(wi++); p.write(f) }; pending = 0 }
+            val k = p.read(out, 480)
+            if (k == 480) { if (started) worst = maxOf(worst, kotlin.math.abs(out[0] - prevLast)); worst = maxOf(worst, maxStep(out)); prevLast = out[479].toInt(); started = true }
+            if (tick > ticks / 2) { sum += p.sizeMs(); cnt++; maxMs = maxOf(maxMs, p.sizeMs()) }
+        }
+        val avg = sum / cnt
+        val tag = "连续音乐 ${if (ppm > 0) "+" else ""}${if (kotlin.math.abs(ppm) >= 10_000) "${ppm / 10_000}%" else "$ppm ppm"} ${secs}s"
+        check("$tag：后半段平均水位 $avg ms、最高 $maxMs ms（目标 80）", avg <= 120 && maxMs <= 150 && avg >= 50, "trim=${p.trimmedMs} ins=${p.insertedMs} smooth=${p.smoothOps}")
+        check("$tag：断流 ${p.underruns}、平滑拼接 ${p.smoothOps} 次（丢 ${p.trimmedMs} ms / 补 ${p.insertedMs} ms）", p.underruns == 0L)
+        check("$tag：最大样本跳变 $worst（原信号 $natural）无爆音", worst <= natural * 16 / 10, "worst=$worst natural=$natural")
+    }
+}
+
+/** 第 5 轮：推入式（手机注入路径）连续音乐 ± 漂移：下游（shell 输出缓冲）水位贴近目标，输出拼接无爆音 */
+fun testMusicDriftPush() {
+    var natural = 0; run { val x = ShortArray(48000) { music(it.toLong()) }; natural = maxStep(x) }
+    for (ppm in intArrayOf(300, -300, 10_000, -10_000)) {
+        val ctl = MmDriftCtl(targetMs = 80); val dp = MmDriftPush(ctl)
+        var level = 80 * 48   // 下游缓冲（样本），从目标开始
+        var wAcc = 0.0; var wi = 0L
+        var prevLast = Int.MIN_VALUE; var worst = 0
+        var sum = 0L; var cnt = 0; var maxMs = 0; var minMs = Int.MAX_VALUE
+        val secs = if (kotlin.math.abs(ppm) >= 10_000) 120 else 300
+        for (tick in 0 until secs * 100) {
+            wAcc += 480.0 * (1 + ppm / 1e6)
+            while (wAcc >= 480) {
+                wAcc -= 480
+                val f = ShortArray(480) { music(wi + it) }; wi += 480
+                dp.process(f) { o -> level += o.size; if (prevLast != Int.MIN_VALUE) worst = maxOf(worst, kotlin.math.abs(o[0] - prevLast)); worst = maxOf(worst, maxStep(o)); prevLast = o[o.size - 1].toInt() }
+            }
+            level = (level - 480).coerceAtLeast(0)
+            if (tick % 25 == 0) ctl.report(level / 48, tick * 10L)
+            if (tick > secs * 50) { sum += level / 48; cnt++; maxMs = maxOf(maxMs, level / 48); minMs = minOf(minMs, level / 48) }
+        }
+        val tag = "推入式连续音乐 ${if (kotlin.math.abs(ppm) >= 10_000) "${ppm / 10_000}%" else "$ppm ppm"}"
+        check("$tag：下游平均 ${sum / cnt} ms（$minMs–$maxMs），目标 80", sum / cnt in 50..120 && maxMs <= 150 && minMs > 10, "drop=${dp.droppedSamples / 48}ms ins=${dp.insertedSamples / 48}ms")
+        check("$tag：最大样本跳变 $worst（原信号 $natural）", worst <= natural * 16 / 10)
+    }
+}
+
+/** 电脑端自测 playout-drift 的同一模拟（手机时钟快 1%、恒定幅度 1000、随机突发，120 s）：共享 MmPlayout 目标 40 ms 时最高水位 < 120 */
+fun testDeskDriftCase() {
+    val p = MmPlayout(targetMs = 40, hardMs = 400)
+    val f = ShortArray(480) { 1000 }; val o = ShortArray(480)
+    val rnd = java.util.Random(1)
+    var pending = 0; var maxMs = 0
+    for (i in 0 until 12_000) {
+        pending += if (i % 100 == 0) 2 else 1
+        if (rnd.nextInt(20) != 0 || pending > 3) { repeat(pending) { p.write(f) }; pending = 0 }
+        p.read(o, 480)
+        if (i > 1000) maxMs = maxOf(maxMs, p.sizeMs())
+    }
+    check("电脑端用例（恒定音 1%）：最高水位 $maxMs ms（以前共享版 390、电脑自有 104）裁剪 ${p.trimmedMs} ms 断流 ${p.underruns}", maxMs < 120 && p.trimmedMs in 600..2400 && p.underruns <= 3)
 }
 
 /** 模拟两端时钟漂移：发送比播放快 / 慢 1 %，60 s 后缓冲仍贴近目标、几乎不断流；断流处无硬跳变 */
@@ -384,7 +477,7 @@ fun testPlayoutDrift() {
         val tag = if (ppm > 0) "发送快 1%" else "发送慢 1%"
         check("播放缓冲 $tag：60 s 后水位 ${p.sizeMs()} ms 接近目标 80（后 30 s 最高 $maxMs）", p.sizeMs() in 40..140 && maxMs < 170, "trim=${p.trimmedMs} ins=${p.insertedMs}")
         check("播放缓冲 $tag：断流 ≤ 1 次（${p.underruns}）", p.underruns <= 1, "trim=${p.trimmedMs} ins=${p.insertedMs} forced=${p.drift.forced}")
-        if (ppm > 0) check("播放缓冲 $tag：裁剪发生在低能量段（强制 ${p.drift.forced} 次）", p.trimmedMs > 300 && p.drift.forced == 0L, "trim=${p.trimmedMs}")
+        if (ppm > 0) check("播放缓冲 $tag：裁剪 ${p.trimmedMs} ms（低能量段整帧 ${p.drift.dropped - p.drift.forced} 次、有声段平滑拼接 ${p.smoothOps} 次）", p.trimmedMs > 300 && p.drift.dropped > p.drift.forced, "trim=${p.trimmedMs}")
         else check("播放缓冲 $tag：靠低能量处补帧（补 ${p.insertedMs} ms）", p.insertedMs > 300, "ins=${p.insertedMs}")
     }
     // 断流：最后一段有声音频之后不硬切到 0
@@ -398,11 +491,49 @@ fun testPlayoutDrift() {
     check("断流：PLC 接缝无硬跳变（跳变 $jump）", k2 == 0 && p.underruns == 1L && jump < 2500 && kotlin.math.abs(o2[479].toInt()) < 50, "k=$k k2=$k2 jump=$jump")
 }
 
+/** 第 5 轮 推理节点：CAPS 新能力位、M_VC 状态、请求方原声 → 节点处理 → 同一会话回传 */
+fun testVcNode() {
+    val st = MmVcStat(MmVcStat.RUNNING, 187, 412, 236, 95, "atri", 2)
+    check("推理节点：M_VC 往返", BIn(st.encode()).let { it.u8(); MmVcStat.decode(it) } == st && st.tempC == 41.2f)
+    check("推理节点：温度未知 / 负温度往返", BIn(st.copy(tempDeci = -1000).encode()).let { it.u8(); MmVcStat.decode(it) }.tempC == null && BIn(st.copy(tempDeci = -55).encode()).let { it.u8(); MmVcStat.decode(it) }.tempDeci == -55)
+    val short = BOut().u8(MmLink.M_VC).u8(2).u16(10).u16(1300).u16(200).u16(80).str8("v").toBytes()
+    check("推理节点：没有热状态字节的短消息也能解", BIn(short).let { it.u8(); MmVcStat.decode(it) } == MmVcStat(2, 10, 300, 200, 80, "v", -1))
+    val c = MmCaps(MmLink.CAP_SEND or MmLink.CAP_RECV or MmLink.CAP_VC_REQ or MmLink.CAP_PCM, 0, 0)
+    check("推理节点：能力位", c.vcReq && !c.vcNode && c.sends && c.wantsRecv && MmCaps(MmLink.CAP_VC_NODE, 0, 0).vcNode)
+    check("推理节点：意图说明", MmSession.intentText(MmLink.CAP_SEND or MmLink.CAP_RECV or MmLink.CAP_VC_REQ) == "发收+请对方代为变声")
+    val code = "246802"
+    var node: MmSession? = null
+    val nodeOnRef = java.util.concurrent.atomic.AtomicBoolean(false)
+    val back = java.util.concurrent.atomic.AtomicInteger(); val bad = java.util.concurrent.atomic.AtomicInteger()
+    val srv = MmLinkServer(0, MmLinkConfig(MmCrypto.random(16), "强机", "android", MmLink.CAP_RECV, MmLink.CODEC_PCM16),
+        { code }, { object : MmSessionListener { override fun onPcm(s: MmSession, pcm: ShortArray) {
+            // 节点：对方请求代为变声且本端开着 → 「推理」（这里取反）后在同一会话回传
+            if (nodeOnRef.get() && s.peerCaps?.vcReq == true) s.sendPcm(ShortArray(pcm.size) { (-pcm[it]).toShort() })
+        } } }, { node = it }, {})
+    srv.start()
+    val gotVc = java.util.concurrent.atomic.AtomicReference<MmVcStat?>()
+    var sent = 0
+    val cli = MmLinkClient.connect("127.0.0.1", srv.boundPort, MmLinkConfig(MmCrypto.random(16), "弱机", "android", MmLink.CAP_SEND or MmLink.CAP_RECV or MmLink.CAP_VC_REQ, MmLink.CODEC_PCM16), code, false,
+        object : MmSessionListener {
+            override fun onPcm(s: MmSession, pcm: ShortArray) { back.incrementAndGet(); if (pcm[100].toInt() != -(tone(480, 6000, 0)[100].toInt())) bad.incrementAndGet() }
+            override fun onVc(s: MmSession, st: MmVcStat) { gotVc.set(st) }
+        })
+    check("推理节点：节点看到请求位、请求方看到节点未开", waitUntil(2000) { node?.peerCaps?.vcReq == true && cli.peerCaps != null } && cli.peerCaps?.vcNode == false)
+    nodeOnRef.set(true)
+    node!!.updateIntent(MmLink.CAP_RECV or MmLink.CAP_SEND or MmLink.CAP_VC_NODE)
+    check("推理节点：节点开启后请求方收到 CAP_VC_NODE", waitUntil(2000) { cli.peerCaps?.vcNode == true })
+    node!!.sendVc(st)
+    check("推理节点：请求方收到节点状态", waitUntil(2000) { gotVc.get() == st } && cli.peerVc == st)
+    repeat(30) { cli.sendPcm(tone(480, 6000, 0)); sent++; Thread.sleep(3) }
+    check("推理节点：原声 → 节点处理 → 同一会话回传（$sent 帧发出，回 ${back.get()} 帧，内容不符 ${bad.get()}）", waitUntil(2000) { back.get() >= 28 } && bad.get() == 0)
+    cli.close(); srv.stop()
+}
+
 fun main() {
     testSpake2Vector(); testSpake2WrongCode(); testHkdf(); testGcmAndWire(); testOpus(); testReorder()
     testLoopback(MmLink.CODEC_PCM16); testLoopback(MmLink.CODEC_OPUS); testTcpOnly()
     testNetHelpers(); testConnectFailures(); testUdpFallback()
-    testCodecFollow(); testBidirectionalSingleSession(); testPairUri(); testHeartbeatAndTarget(); testDriftCtl(); testPlayoutDrift()
+    testCodecFollow(); testBidirectionalSingleSession(); testPairUri(); testHeartbeatAndTarget(); testDriftCtl(); testPlayoutDrift(); testMusicDrift(); testMusicDriftPush(); testDeskDriftCase(); testVcNode()
     println("\n通过 $passes，失败 $fails")
     if (fails > 0) kotlin.system.exitProcess(1)
 }

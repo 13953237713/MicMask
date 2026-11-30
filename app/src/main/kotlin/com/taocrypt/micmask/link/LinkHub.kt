@@ -79,6 +79,19 @@ data class LinkState(
     val txHold: Boolean = false,
     /** 双向：接收注入 + 发送取真麦（会开本机麦，部分 App 可能被系统并发录音仲裁静音） */
     val biDir: Boolean = false,
+    // 推理节点（第 5 轮）
+    /** 弱机：请对方代为变声（本机发原声，对方变声后回传注入） */
+    val vcRemote: Boolean = false,
+    /** 弱机：对方节点状态（一行：音色、负载、温度、推理耗时）；空 = 对方没开 / 没连上 */
+    val vcPeer: String = "",
+    /** 弱机：对方没开「为对方变声」或版本过旧，暂不发原声 */
+    val vcPeerMissing: Boolean = false,
+    /** 强机：为对方变声开关 */
+    val vcNode: Boolean = false,
+    /** 强机：正在为谁变声（空 = 没有请求方） */
+    val vcServing: String = "",
+    /** 强机：节点状态（加载中 / 推理耗时 / 出错） */
+    val vcNodeLine: String = "",
     // 本机
     val name: String = "",
     val ips: List<String> = emptyList(),
@@ -213,7 +226,10 @@ object LinkHub {
         if (app != null) return
         app = ctx.applicationContext
         proto = prefs()?.getInt("link_proto", PROTO_MM)?.takeIf { it == PROTO_MM || it == PROTO_MICYOU } ?: PROTO_MM
-        upd { it.copy(name = deviceName(), proto = proto, code = if (proto == PROTO_MM) pairCode() else "", saved = loadSaved(), auto = autoOn()) }
+        upd { it.copy(name = deviceName(), proto = proto, code = if (proto == PROTO_MM) pairCode() else "", saved = loadSaved(), auto = autoOn(),
+            vcRemote = prefs()?.getBoolean("link_vc_req", false) ?: false, vcNode = prefs()?.getBoolean("link_vc_node", false) ?: false) }
+        // 远程连接（Tailscale，实验，第 5 轮）：上次开着且插件已下载 → 后台启动节点
+        runCatching { LinkTailscale.init(ctx) }.onFailure { L.w("传音：Tailscale 初始化失败：${it.message}") }
     }
 
     // ================================================================= 设备名称
@@ -420,7 +436,7 @@ object LinkHub {
         if (codecPref() == 1) MmLink.CODEC_PCM16 else MmLink.CODEC_OPUS, followPeerCodec = true)
 
     /** 发送连接的意图：发；「接收」也开着（自有协议）时同时声明收——对端若也在发，可以直接在这条连接上回传（同一条会话双向） */
-    private fun txIntent() = MmLink.CAP_SEND or (if (rxRun && rxProto == PROTO_MM) MmLink.CAP_RECV else 0)
+    private fun txIntent() = MmLink.CAP_SEND or (if ((rxRun && rxProto == PROTO_MM) || vcRemoteOn()) MmLink.CAP_RECV else 0) or (if (vcRemoteOn()) MmLink.CAP_VC_REQ else 0)
 
     /** 「接收」开关变化时同步到正在发送的连接（重发 CAPS） */
     private fun syncTxIntent() { ((client as? MmTx)?.s)?.takeIf { !it.closed }?.updateIntent(txIntent()) }
@@ -694,7 +710,7 @@ object LinkHub {
             client?.close(endMsg); client = null
             txRun = false; micYield = false; txManual = false
             L.i("传音：发送结束（$endMsg）")
-            upd { it.copy(txHold = false, biDir = false, txOn = false, txConnected = false, txPhase = 0, txError = err, txStatus = endMsg) }
+            upd { it.copy(txHold = false, biDir = false, txOn = false, txConnected = false, txPhase = 0, txError = err, txStatus = endMsg, vcPeer = "", vcPeerMissing = false) }
             serviceSync()
         }
     }
@@ -778,9 +794,28 @@ object LinkHub {
                 //  - 自己的变声在运行 → 取注入前输出（tap，对方听到的就是变声后的声音）；
                 //  - 都没开 → App 自己录原始麦克风（mic）。
                 val rxLive = linkRxActive
+                // 第 5 轮：请对方代为变声 → 发的必须是原声（真麦），回传的变声结果走接收注入；对方没声明「为对方变声」时不发（免得原声被当成普通传音注入）
+                val vcReq = p == PROTO_MM && vcRemoteOn()
+                val mses = (cl as? MmTx)?.s
+                if (vcReq) {
+                    val missing = mses?.peerCaps?.vcNode != true
+                    if (missing != _state.value.vcPeerMissing) {
+                        upd { it.copy(vcPeerMissing = missing) }
+                        L.i(if (missing) "传音：代为变声 对方「${mses?.peerName ?: t.label}」没开「为对方变声」（或版本过旧），暂不发原声" else "传音：代为变声 对方已开「为对方变声」，开始发原声")
+                    }
+                    if (missing) {
+                        rec?.let { runCatching { it.stop() }; it.release() }; rec = null
+                        if (src == "tap" || src == "tapmic") { MicInjector.linkTap(false); MicInjector.linkTapMic(false); tapOn = false }
+                        src = ""
+                        Thread.sleep(50)
+                        vcStatTick(mses, now0 = System.currentTimeMillis())
+                        continue
+                    }
+                    vcStatTick(mses, System.currentTimeMillis())
+                } else if (_state.value.vcPeerMissing) upd { it.copy(vcPeerMissing = false, vcPeer = "") }
                 // phone15：接收注入中、而这条发送是自动连接发起的 → 暂停（hold）：不取真麦、不开 App 麦，只发空帧保活（同一连接双向的回传还要靠这条连接）
-                val hold = rxLive && !txManual
-                val want = when { hold -> "hold"; rxLive && MicInjector.liveOn -> "tapmic"; MicInjector.liveOn && !rxLive -> "tap"; else -> "" }
+                val hold = rxLive && !txManual && !vcReq
+                val want = when { hold -> "hold"; vcReq && MicInjector.liveOn -> "tapmic"; rxLive && MicInjector.liveOn -> "tapmic"; MicInjector.liveOn && !rxLive -> "tap"; else -> "" }
                 val bi = rxLive && !hold && src == "tapmic"
                 if (bi != _state.value.biDir) upd { it.copy(biDir = bi) }
                 if (want != lastWant) { lastWant = want; tapMiss = 0 }
@@ -791,6 +826,7 @@ object LinkHub {
                     if (tapOn) {
                         src = want; micYield = false
                         if (want == "tap") { upd { it.copy(txSource = tr("变声输出（对方听到的声音）")) }; L.i("传音：音源 → 变声输出（shell 注入前取点）") }
+                        else if (vcReq) { upd { it.copy(txSource = tr("原声（请对方代为变声）")) }; L.i("传音：音源 → 真麦（请对方代为变声，经注入服务取）") }
                         else { upd { it.copy(txSource = tr("原始麦克风（接收注入中，不会把收到的声音发回去）")) }; L.i("传音：音源 → 真麦（接收注入中，经注入服务取，防回环）") }
                     } else if (++tapMiss == 1) L.w("传音：注入服务不支持取点（版本不一致？），改用原始麦克风")
                 }
@@ -830,7 +866,7 @@ object LinkHub {
                         rec = openMic()
                         if (rec == null) { return TxEnd(tr("打开麦克风失败：可能被其他应用占用"), true, false, "openMic failed") }
                         src = "mic"
-                        upd { it.copy(txSource = tr("原始麦克风（未开变声）")) }
+                        upd { it.copy(txSource = if (vcReq) tr("原声（请对方代为变声）") else tr("原始麦克风（未开变声）")) }
                         L.i("传音：音源 → 原始麦克风（App 录音，未开变声）")
                     }
                     val k = rec.read(buf, 0, buf.size)
@@ -891,8 +927,9 @@ object LinkHub {
     private val playBuf = MmPlayout(PRIME_MS)
     /** 接收缓冲目标水位：随抖动、传输方式（TCP 时更高）、断流自适应（2.1.1-alpha.13） */
     private val rxTarget = MmBufTarget(udpMin = 60, udpMax = 140, tcpMin = 100, tcpMax = 200)
-    /** 注入路径的漂移裁剪（推给 shell 前在低能量帧上丢 / 补） */
+    /** 注入路径的漂移裁剪（推给 shell 前丢 / 补：低能量帧整帧，有声段平滑拼接，第 5 轮） */
     private val rxDrift = MmDriftCtl(PRIME_MS)
+    private val rxPush = MmDriftPush(rxDrift)
     @Volatile private var rxTargetMs = PRIME_MS
     @Volatile private var shellPrimeMs = PRIME_MS
     /** 传音接收的注入从开始接管到停止期间为 true（发送端据此改取真麦，防回环） */
@@ -927,9 +964,10 @@ object LinkHub {
                 val ms = MmLinkServer(port, mmCfg(MmLink.CAP_RECV), { pairCode() },
                     listenerFor = { object : MmSessionListener {
                         override fun onPcm(s: MmSession, pcm: ShortArray) = onRxPcmFrom(pcm, s)
-                        override fun onClosed(s: MmSession, reason: String) = onRxPeer(null, reason)
+                        override fun onCaps(s: MmSession, peer: MmCaps) = onRxCaps(s, peer)
+                        override fun onClosed(s: MmSession, reason: String) { if (vcNode?.ses === s) stopVcNode(tr("对方已断开")); onRxPeer(null, reason) }
                     } },
-                    onSession = { ses -> ses.localBufMs = { _state.value.rxBufMs }; onRxPeer("${rememberSender(ses)}（${ses.peerIp.hostAddress}）", "") },
+                    onSession = { ses -> ses.localBufMs = { _state.value.rxBufMs }; if (vcNodeOn()) ses.updateIntent(nodeIntent(ses)); onRxPeer("${rememberSender(ses)}（${ses.peerIp.hostAddress}）", "") },
                     log = { L.i("传音：接收 $it") })
                 ms.start(); upd { it.copy(code = code) }; MmRx(ms)
             } else {
@@ -987,6 +1025,7 @@ object LinkHub {
         if (user) { setRxWanted(false); rxRetryGen++ }
         if (!rxRun) return
         rxRun = false; rxPeerId = ""
+        stopVcNode(tr("接收已关闭"))
         unregisterNsd()
         server?.stop(); server = null
         stopInject(tr("接收已关闭"))
@@ -1052,6 +1091,10 @@ object LinkHub {
      * 只用正在出声的那一路（300 ms 内没新包才切到另一路），避免同一个声音叠两遍。
      */
     private fun onRxPcmFrom(pcm: ShortArray, src: Any) {
+        // 推理节点：请求方发来的是原声，交给本机推理后在同一会话回传，不注入 / 不外放
+        vcNode?.let { n -> if (src === n.ses) { n.eng.feed(pcm); n.inFrames++; return } }
+        // 对方请求的是「代为变声」（发来的是原声）但本机节点没在跑（加载失败 / 忙）：原声不注入、不外放
+        if (src is MmSession && src.peerCaps?.vcReq == true) return
         if (!rxRun) return
         val now = System.currentTimeMillis()
         val cur = rxSrc
@@ -1086,14 +1129,16 @@ object LinkHub {
         }
     }
 
-    /** 注入路径：漂移裁剪（低能量帧上丢 / 补）+ 断流恢复淡入，然后推给 shell */
+    /**
+     * 注入路径：漂移裁剪 + 断流恢复淡入，然后推给 shell。第 5 轮：一直有声（音乐、连续说话）时不再等 1.5 s 才硬丢 10 ms，
+     * 而是按偏差缩短等待、在有声段用 WSOLA 式拼接平滑丢 / 补 5–15 ms（MmDriftPush），连续音乐下 shell 缓冲不再越积越多。
+     */
     private fun pushInject(pcm: ShortArray) {
-        when (rxDrift.decide(pcm)) {
-            MmDriftCtl.DROP -> return
-            MmDriftCtl.INSERT -> MicInjector.livePush(if (MmDsp.quiet(pcm)) ShortArray(pcm.size) else pcm.copyOf())
+        if (pcm.size != MmLink.FRAME) { MicInjector.livePush(pcm); return }
+        rxPush.process(pcm) { o ->
+            val f = if (rxFadeIn) o.copyOf().also { MmDsp.fadeIn(it, 0, minOf(it.size, SR * 5 / 1000)); rxFadeIn = false } else o
+            MicInjector.livePush(f)
         }
-        val f = if (rxFadeIn) pcm.copyOf().also { MmDsp.fadeIn(it, 0, minOf(it.size, SR * 5 / 1000)); rxFadeIn = false } else pcm
-        MicInjector.livePush(f)
     }
 
     private fun startInject() {
@@ -1110,7 +1155,7 @@ object LinkHub {
         val prime = rxTargetMs
         L.i("传音：开始注入远端音频 目标=${if (MicInjector.scopeAuto) "自动识别" else target} 预缓冲 ${prime}ms（随链路自适应）")
         upd { it.copy(rxStatus = tr("正在接管麦克风…")) }
-        linkRxActive = true; shellPrimeMs = prime; rxDrift.reset(); rxDrift.targetMs = prime
+        linkRxActive = true; shellPrimeMs = prime; rxPush.reset(); rxDrift.targetMs = prime
         MicInjector.startLive(c, target, 0f, source, external = true, primeMs = prime, rvcInShell = false, linkRx = true) { msg ->
             if (MicInjector.liveOn && !injected) {
                 injected = true; injectStarting = false
@@ -1217,12 +1262,199 @@ object LinkHub {
                 L.i("传音：接收 ← ${s.peer}（${s.transport.ifEmpty { "?" }}，${if (rxProto == PROTO_MM) "自有协议" else "MicYou"}${s.extra}）包 ${s.packets}（+${s.packets - lastPk}）丢包 ${s.lost}（+${s.lost - lastLost}，" +
                     "${if (total > 0) "%.1f".format(s.lost * 100.0 / total) else "0.0"}%）乱序 ${s.reordered} 迟到 ${s.late} 抖动 ${"%.1f".format(s.jitterMs)}ms " +
                     "缓冲 ${bufMs}ms（目标 $target）RTT ${rtt}ms 延迟估计 ${lat}ms " +
-                    (if (injected) "注入=是 断流 ${MicInjector.underNow} 漂移丢 ${rxDrift.dropped * 10}ms 补 ${rxDrift.inserted * 10}ms" else if (playThread != null) "外放${if (rxSpeakerFallback) "（变声占用注入）" else ""} 断流 ${playBuf.underruns} 裁剪 ${playBuf.trimmedMs}ms 补 ${playBuf.insertedMs}ms PLC ${playBuf.plcFrames}" else "注入=否") +
+                    (if (injected) "注入=是 断流 ${MicInjector.underNow} 漂移丢 ${rxPush.droppedSamples / 48}ms 补 ${rxPush.insertedSamples / 48}ms（有声段平滑 ${rxDrift.forced} 次）" else if (playThread != null) "外放${if (rxSpeakerFallback) "（变声占用注入）" else ""} 断流 ${playBuf.underruns} 裁剪 ${playBuf.trimmedMs}ms 补 ${playBuf.insertedMs}ms（平滑 ${playBuf.smoothOps} 次）PLC ${playBuf.plcFrames}" else "注入=否") +
                     (if (s.opusPackets > 0) " Opus包(未解) ${s.opusPackets}" else "") + (if (s.rejected > 0) " 拒收 ${s.rejected}" else ""))
                 lastLog = now; firstLog = false; lastPk = s.packets; lastLost = s.lost
             }
         }
     }
+
+    // ================================================================= 推理节点（第 5 轮：强机替弱机变声）
+
+    /**
+     * App 进程里的实时变声引擎（由 MainViewModel 按当前音色与 AI 设置提供；LinkHub 不依赖模型代码）。
+     * 输入是请求方发来的原声（48 kHz 单声道），输出一块一块回调（块长 = 当前档位，约 250–500 ms）。
+     */
+    interface VcEngine {
+        /** 加载模型并开始；阻塞到开始（或抛异常）。[out] 在合成线程回调变声结果 */
+        fun start(onStage: (String) -> Unit, out: (ShortArray) -> Unit)
+        fun feed(pcm: ShortArray)
+        fun stop()
+        /** 最近一块从输入到输出的推理延迟（ms） */
+        val lagMs: Int
+        /** 每块时长（ms） */
+        val blockMs: Int
+        val voice: String
+    }
+    @Volatile var vcEngineFactory: (() -> VcEngine?)? = null
+
+    private class VcNode(val ses: MmSession, val eng: VcEngine) {
+        @Volatile var run = true
+        @Volatile var state = MmVcStat.LOADING
+        /** 推理输出一块一块到（突发），按 10 ms 节拍匀速回传；水位 = 块长 + 80 ms（与本机变声的预缓冲同一规则），时钟漂移由共享漂移裁剪处理 */
+        val out = MmPlayout(targetMs = 380, hardMs = 900)
+        @Volatile var inFrames = 0L
+        @Volatile var outFrames = 0L
+        val t0 = System.currentTimeMillis()
+    }
+    @Volatile private var vcNode: VcNode? = null
+
+    fun vcNodeOn() = prefs()?.getBoolean("link_vc_node", false) ?: false
+    fun vcRemoteOn() = prefs()?.getBoolean("link_vc_req", false) ?: false
+    private fun nodeIntent(s: MmSession) = MmLink.CAP_RECV or MmLink.CAP_VC_NODE or (if (s.peerCaps?.vcReq == true) MmLink.CAP_SEND else 0)
+
+    /** 强机：「为对方变声」开关。开着时连到本机「接收」的设备若请求代为变声，就用本机当前音色推理后回传 */
+    fun setVcNode(on: Boolean) {
+        prefs()?.edit()?.putBoolean("link_vc_node", on)?.apply()
+        upd { it.copy(vcNode = on, vcNodeLine = if (on) it.vcNodeLine else "", vcServing = if (on) it.vcServing else "") }
+        L.i("传音：为对方变声 ${if (on) "开" else "关"}")
+        val s = (server as? MmRx)?.c
+        if (on) { if (s != null && !s.closed) { s.updateIntent(nodeIntent(s)); if (s.peerCaps?.vcReq == true) startVcNode(s) } }
+        else { stopVcNode(tr("已关闭为对方变声")); if (s != null && !s.closed) s.updateIntent(MmLink.CAP_RECV) }
+    }
+
+    /** 弱机：「请对方代为变声」开关。需要同一条连接回传 → 自动打开本机「接收」（注入管线复用接收的） */
+    @Volatile private var vcAutoRx = false
+    fun setVcRemote(on: Boolean) {
+        prefs()?.edit()?.putBoolean("link_vc_req", on)?.apply()
+        upd { it.copy(vcRemote = on, vcPeer = "", vcPeerMissing = false) }
+        L.i("传音：请对方代为变声 ${if (on) "开" else "关"}")
+        if (on && !rxRun && proto == PROTO_MM) { vcAutoRx = true; startReceive(user = false) }
+        else if (!on && vcAutoRx) { vcAutoRx = false; if (!rxWanted()) stopReceive(user = false) }
+        syncTxIntent()
+    }
+
+    private fun onRxCaps(s: MmSession, c: MmCaps) {
+        if (!vcNodeOn()) { if (c.vcReq) L.i("传音：「${s.peerName}」请求代为变声，但本机没开「为对方变声」"); return }
+        s.updateIntent(nodeIntent(s))
+        if (c.vcReq) startVcNode(s) else if (vcNode?.ses === s) stopVcNode(tr("对方取消了代为变声"))
+    }
+
+    private fun startVcNode(s: MmSession) {
+        if (vcNode?.ses === s) return
+        stopVcNode(tr("换了请求方"))
+        val (cpu, temp, th) = sysLoad()
+        if (MicInjector.liveOn && !linkRxActive) {
+            s.sendVc(MmVcStat(MmVcStat.BUSY, cpu, temp, 0, 0, "", th))
+            upd { it.copy(vcServing = s.peerName, vcNodeLine = tr("本机正在变声：先停止本机变声，才能为对方变声")) }
+            s.updateIntent(MmLink.CAP_RECV)   // 撤掉 CAP_VC_NODE：请求方据此停发原声
+            L.w("传音：为对方变声 拒绝「${s.peerName}」：本机实时变声在运行（推理只能二选一）")
+            return
+        }
+        val eng = runCatching { vcEngineFactory?.invoke() }.getOrNull()
+        if (eng == null) {
+            s.sendVc(MmVcStat(MmVcStat.FAILED, cpu, temp, 0, 0, "", th))
+            upd { it.copy(vcServing = s.peerName, vcNodeLine = tr("本机还没有可用的音色：先在变声页下载或导入")) }
+            s.updateIntent(MmLink.CAP_RECV)
+            L.w("传音：为对方变声 失败：没有可用音色")
+            return
+        }
+        val n = VcNode(s, eng); vcNode = n
+        Thread({ vcNodeLoop(n) }, "link-vc-node").apply { start() }
+    }
+
+    private fun stopVcNode(why: String) {
+        val n = vcNode ?: return
+        vcNode = null; n.run = false
+        runCatching { n.ses.sendVc(MmVcStat(MmVcStat.OFF, 0, -1000, 0, 0, n.eng.voice)) }
+        upd { it.copy(vcServing = "", vcNodeLine = why) }
+        L.i("传音：为对方变声 结束（$why），共收原声 ${n.inFrames * 10 / 1000}s、回传 ${n.outFrames * 10 / 1000}s")
+    }
+
+    private fun vcNodeLoop(n: VcNode) {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
+        val peer = n.ses.peerName
+        L.i("传音：为对方变声 开始：「$peer」，音色 ${n.eng.voice}")
+        upd { it.copy(vcServing = peer, vcNodeLine = tr("正在加载模型…")) }
+        Thread({
+            var lastLog = 0L
+            while (n.run && !n.ses.closed) {
+                val (cpu, temp, th) = sysLoad()
+                val st = MmVcStat(n.state, cpu, temp, n.eng.lagMs, n.out.sizeMs(), n.eng.voice, th)
+                n.ses.sendVc(st)
+                if (n.state == MmVcStat.RUNNING) upd { it.copy(vcNodeLine = tr("推理 {0} ms · 回传缓冲 {1} ms · CPU {2}% · {3}", st.inferMs, st.bufMs, cpu, tempText(temp, th))) }
+                val now = System.currentTimeMillis()
+                if (now - lastLog >= 10_000) {
+                    lastLog = now
+                    L.i("传音：为对方变声 → 「$peer」状态=${n.state} 音色 ${n.eng.voice} 块 ${n.eng.blockMs}ms 推理延迟 ${st.inferMs}ms 回传缓冲 ${st.bufMs}ms（目标 ${n.out.targetMs}，断流 ${n.out.underruns} 裁剪 ${n.out.trimmedMs}ms 补 ${n.out.insertedMs}ms）" +
+                        " 收 ${n.inFrames} 帧 发 ${n.outFrames} 帧 RTT ${n.ses.rttMs}ms CPU ${cpu}% ${tempText(temp, th)}")
+                }
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
+            }
+        }, "link-vc-stat").apply { isDaemon = true; start() }
+        try {
+            n.eng.start({ stage -> upd { it.copy(vcNodeLine = stage) } }) { pcm -> n.out.write(pcm) }
+            n.out.targetMs = n.eng.blockMs + 80
+            n.state = MmVcStat.RUNNING
+            L.i("传音：为对方变声 模型就绪（${(System.currentTimeMillis() - n.t0) / 1000.0}s），块 ${n.eng.blockMs}ms，回传缓冲目标 ${n.out.targetMs}ms")
+            val f = ShortArray(MmLink.FRAME)
+            var next = System.nanoTime()
+            while (n.run && !n.ses.closed) {
+                n.out.read(f, f.size)
+                n.ses.sendPcm(f); n.outFrames++
+                next += 10_000_000L
+                val w = next - System.nanoTime()
+                if (w > 0) Thread.sleep(w / 1_000_000, (w % 1_000_000).toInt()) else if (w < -200_000_000L) next = System.nanoTime()
+            }
+        } catch (_: InterruptedException) {
+        } catch (t: Throwable) {
+            n.state = MmVcStat.FAILED
+            val (cpu, temp, th) = sysLoad()
+            runCatching { n.ses.sendVc(MmVcStat(MmVcStat.FAILED, cpu, temp, 0, 0, n.eng.voice, th)) }
+            upd { it.copy(vcNodeLine = tr("推理启动失败：{0}", t.message ?: t.javaClass.simpleName)) }
+            runCatching { if (!n.ses.closed) n.ses.updateIntent(MmLink.CAP_RECV) }
+            L.e("传音：为对方变声 推理失败", t)
+        } finally {
+            runCatching { n.eng.stop() }
+            if (vcNode === n) { vcNode = null; upd { it.copy(vcServing = "") } }
+        }
+    }
+
+    /** 弱机：每秒刷新对方节点状态，每 10 s 写一行延迟统计 */
+    private var vcLastUi = 0L
+    private var vcLastLog = 0L
+    private fun vcStatTick(s: MmSession?, now0: Long) {
+        if (s == null || now0 - vcLastUi < 1000) return
+        vcLastUi = now0
+        val v = s.peerVc?.takeIf { now0 - s.peerVcMs < 6000 }
+        val line = when {
+            v == null -> if (s.peerCaps?.vcNode == true) tr("对方已开「为对方变声」，等待状态…") else ""
+            v.state == MmVcStat.LOADING -> tr("对方正在加载音色…")
+            v.state == MmVcStat.BUSY -> tr("对方正在自己变声，暂时不能代为变声")
+            v.state == MmVcStat.FAILED -> tr("对方推理启动失败（没有音色或模型出错）")
+            v.state == MmVcStat.OFF -> tr("对方已停止代为变声")
+            else -> tr("{0} · 推理 {1} ms · 对方 CPU {2}% · {3}", v.voice.ifEmpty { "?" }, v.inferMs, v.cpuPct, tempText(v.tempDeci, v.thermal))
+        }
+        if (line != _state.value.vcPeer) upd { it.copy(vcPeer = line) }
+        if (now0 - vcLastLog >= 10_000 && v != null) {
+            vcLastLog = now0
+            val rtt = s.rttMs.coerceAtLeast(0)
+            val rxBuf = _state.value.rxBufMs
+            // 端到端估计：本机采集 10 + 上行 RTT/2 + 对方推理延迟（含块长）+ 对方回传缓冲 + 下行 RTT/2 + 本机接收 / 注入缓冲
+            val e2e = 10 + rtt + v.inferMs + v.bufMs + rxBuf
+            L.i("传音：代为变声 延迟 估计端到端 ${e2e}ms = 采集 10 + RTT $rtt + 对方推理 ${v.inferMs} + 对方回传缓冲 ${v.bufMs} + 本机接收缓冲 $rxBuf；" +
+                "对方状态=${v.state} 音色 ${v.voice} CPU ${v.cpuPct}% ${tempText(v.tempDeci, v.thermal)}；本机发 ${s.txPackets} 帧 收 ${s.rxPackets} 帧 丢 ${s.rxLost}")
+        }
+    }
+
+    private fun tempText(tempDeci: Int, thermal: Int): String =
+        (if (tempDeci > -1000) tr("电池 {0}°C", "%.1f".format(tempDeci / 10f)) else tr("温度未知")) +
+            (if (thermal >= 0) " · " + when (thermal) { 0 -> tr("温控正常"); 1 -> tr("轻微发热"); 2 -> tr("温控中等"); 3 -> tr("温控严重"); else -> tr("温控紧急") } else "")
+
+    private var cpuT0 = 0L; private var wallT0 = 0L; private var cpuLast = 0
+    /** 本机负载：App 进程 CPU 占用（单核 = 100%）、电池温度 ×10、系统温控状态（API 29+，否则 −1） */
+    @Synchronized fun sysLoad(): Triple<Int, Int, Int> {
+        val c = app ?: return Triple(0, -1000, -1)
+        val cpu = android.os.Process.getElapsedCpuTime(); val wall = android.os.SystemClock.elapsedRealtime()
+        if (wallT0 > 0 && wall - wallT0 >= 500) { cpuLast = ((cpu - cpuT0) * 100 / (wall - wallT0)).toInt(); cpuT0 = cpu; wallT0 = wall }
+        else if (wallT0 == 0L) { cpuT0 = cpu; wallT0 = wall }
+        val temp = runCatching { c.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))?.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) }.getOrNull()
+            ?.takeIf { it != Int.MIN_VALUE } ?: -1000
+        val th = if (Build.VERSION.SDK_INT >= 29) runCatching { (c.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).currentThermalStatus }.getOrDefault(-1) else -1
+        return Triple(cpuLast, temp, th)
+    }
+    /** 强机界面：本机负载一行 */
+    fun loadText(): String { val (cpu, t, th) = sysLoad(); return tr("本机 CPU {0}% · {1}", cpu, tempText(t, th)) }
 
     /** 全部停止（App 退出、通知栏「停止」） */
     fun stopAll() { stopSend(); stopReceive(); stopDiscovery() }

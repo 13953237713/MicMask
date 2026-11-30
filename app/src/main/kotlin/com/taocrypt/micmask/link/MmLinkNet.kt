@@ -72,6 +72,8 @@ interface MmSessionListener {
     /** 按序、已解码（含 FEC/PLC 补帧）的 48 kHz 单声道 10 ms PCM；在网络线程回调，不要阻塞 */
     fun onPcm(s: MmSession, pcm: ShortArray) {}
     fun onCaps(s: MmSession, peer: MmCaps) {}
+    /** 对方（推理节点）发来的状态（第 5 轮 M_VC） */
+    fun onVc(s: MmSession, st: MmVcStat) {}
     fun onClosed(s: MmSession, reason: String) {}
 }
 
@@ -98,6 +100,9 @@ class MmSession internal constructor(
     @Volatile var closeReason = ""; private set
     @Volatile var rttMs = -1; private set
     @Volatile var peerStats: MmStats? = null; private set
+    /** 对方（推理节点）最近一次发来的状态；没有 = 对方不是节点或旧版 */
+    @Volatile var peerVc: MmVcStat? = null; private set
+    @Volatile var peerVcMs = 0L; private set
     @Volatile var lastRxMs = nowMs(); private set
     /** 本端发音频走 UDP（true）还是 TCP */
     @Volatile var udpTx = false; private set
@@ -213,8 +218,11 @@ class MmSession internal constructor(
         if (closed || newIntent == intent) return
         intent = newIntent
         runCatching { sendCtrl(cfg.capsFor(newIntent).encode()) }
-        log("本端意图改为：${if (newIntent and MmLink.CAP_SEND != 0) "发" else ""}${if (newIntent and MmLink.CAP_RECV != 0) "收" else ""}")
+        log("本端意图改为：${intentText(newIntent)}")
     }
+
+    /** 推理节点（第 5 轮）：给请求方发状态。对方是旧版时它会忽略这条消息 */
+    fun sendVc(st: MmVcStat) { if (!closed) runCatching { sendCtrl(st.encode()) } }
 
     /** 改发送编码（例：上层要固定 PCM / Opus）；对方不支持 Opus 时只能 PCM。返回实际生效的编码 */
     fun setTxCodec(codec: Int): Int {
@@ -243,7 +251,7 @@ class MmSession internal constructor(
             MmLink.M_CAPS -> {
                 val c = MmCaps.decode(i); peerCaps = c
                 txCodec = MmCaps.pickCodec(cfg.capsFor(intent), c, cfg.followPeerCodec)
-                log("对端能力：${if (c.sends) "发" else ""}${if (c.wantsRecv) "收" else ""} 偏好=${if (c.preferCodec == MmLink.CODEC_OPUS) "Opus" else "PCM"}${if (c.prefRx) "（接收偏好）" else "（旧版）"}；" +
+                log("对端能力：${intentText(c.flags)} 偏好=${if (c.preferCodec == MmLink.CODEC_OPUS) "Opus" else "PCM"}${if (c.prefRx) "（接收偏好）" else "（旧版）"}；" +
                     "本端发送编码=${if (txCodec == MmLink.CODEC_OPUS) "Opus" else "PCM"}${if (cfg.followPeerCodec && c.prefRx) "（跟随接收方）" else ""}")
                 listener.onCaps(this, c)
             }
@@ -252,6 +260,7 @@ class MmSession internal constructor(
             MmLink.M_STATS -> peerStats = MmStats.decode(i)
             MmLink.M_BYE -> close("对方已断开：${runCatching { i.str8() }.getOrDefault("")}", sendBye = false)
             MmLink.M_AUDIO -> { rxViaUdp = false; onAudio(MmWire.tcpAudioDecode(i)) }
+            MmLink.M_VC -> { val v = MmVcStat.decode(i); peerVc = v; peerVcMs = nowMs(); listener.onVc(this, v) }
             MmLink.M_UDP_OK -> { if (!isClient && udpPeer != null && !udpTx) { udpTx = true; probesAfterOk = 0; lastProbeRxMs = nowMs(); log("UDP 双向已通，音频改走 UDP") } }
             else -> {}  // 未知消息忽略（向前兼容）
         }
@@ -441,6 +450,9 @@ class MmSession internal constructor(
     }
 
     companion object {
+        /** 意图 / 能力位的中文说明（日志用）：发、收、为对方变声（节点）、请对方代为变声 */
+        fun intentText(f: Int): String = (if (f and MmLink.CAP_SEND != 0) "发" else "") + (if (f and MmLink.CAP_RECV != 0) "收" else "") +
+            (if (f and MmLink.CAP_VC_NODE != 0) "+为对方变声" else "") + (if (f and MmLink.CAP_VC_REQ != 0) "+请对方代为变声" else "")
         const val HEARTBEAT_MS = 5000L
         /** TCP 发送队列里最多积压的音频帧（10 ms/帧）；更多时丢最旧的 */
         const val TCP_AUDIO_Q = 20

@@ -64,6 +64,8 @@ import com.taocrypt.micmask.link.MicYou
 import com.taocrypt.micmask.link.MmLink
 import com.taocrypt.micmask.link.MmNet
 import com.taocrypt.micmask.link.SavedDevice
+import com.taocrypt.micmask.link.LinkTailscale
+import com.taocrypt.micmask.ts.TsLinkAdapter
 import com.taocrypt.micmask.tr
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -215,11 +217,20 @@ private fun LinkSendCard(st: UiState) {
         else withMic { LinkHub.startSend(h, p, label, known, id) }
     }
 
+    val tsu by LinkTailscale.state.collectAsStateWithLifecycle()
     Card(Modifier.fillMaxWidth().padding(LinkPad)) {
+        // 第 5 轮 推理节点（弱机侧）：本机只采原声，对方（强机）用它的音色变声后回传，本机注入目标 App
+        if (mm) SwitchPreference(checked = ls.vcRemote, onCheckedChange = { LinkHub.setVcRemote(it) }, title = tr("请对方代为变声"),
+            summary = when {
+                !ls.vcRemote -> tr("本机太卡时：把原声发给另一台手机，它用自己的音色变声后传回来，本机注入目标应用（对方要打开「为对方变声」）")
+                ls.txPhase == 2 && ls.vcPeerMissing -> tr("对方没打开「为对方变声」或版本过旧：暂不发送原声")
+                ls.txPhase == 2 && ls.vcPeer.isNotEmpty() -> ls.vcPeer
+                else -> tr("已开：连接一台打开了「为对方变声」的手机（会同时打开本机「接收」来注入回传的声音）")
+            })
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             // 状态
             when {
-                ls.txPhase == 2 -> StatusLine(2, tr("已连接 {0}", ls.txTarget), latencyChips(ls), if (ls.txSource.isNotEmpty()) tr("音源：{0}", ls.txSource) else "")
+                ls.txPhase == 2 -> StatusLine(if (ls.vcRemote && ls.vcPeerMissing) 3 else 2, tr("已连接 {0}", ls.txTarget), latencyChips(ls), if (ls.txSource.isNotEmpty()) tr("音源：{0}", ls.txSource) else "")
                 ls.txPhase == 1 || ls.txPhase == 3 -> StatusLine(1, ls.txStatus.ifEmpty { tr("正在连接…") })
                 ls.txError && ls.txStatus.isNotEmpty() -> StatusLine(3, ls.txStatus)
                 else -> StatusLine(0, if (ls.txStatus.isNotEmpty() && ls.txStatus != tr("已停止")) ls.txStatus else tr("未连接"),
@@ -259,6 +270,20 @@ private fun LinkSendCard(st: UiState) {
             nearby.forEach { d ->
                 DeviceRow(d.phone, d.name, "${d.host}:${d.port}", null, enabled = !ls.txOn, active = false,
                     onClick = { connectTo(d.host, d.port, d.name, "", LinkHub.codeFor(d)) })
+            }
+
+            // 远程连接（Tailscale，实验）：tailnet 里没有组播，搜不到 mDNS，改从节点的 peers 列表选
+            if (mm && tsu.phase == LinkTailscale.RUNNING) {
+                SectionLabel(tr("Tailscale 里的设备"))
+                val peers = tsu.peers.filter { it.ips.isNotEmpty() }
+                if (peers.isEmpty()) Text(tr("tailnet 里还没有别的设备：在另一台设备的 MicMask 里也打开「远程连接（Tailscale）」并登录同一个账号"), fontSize = 14.sp, color = summary)
+                peers.forEach { pe ->
+                    val ip = pe.ips.firstOrNull { !it.contains(':') } ?: pe.ips.first()
+                    val sv = ls.saved.firstOrNull { it.isTarget && it.host == ip && it.proto == LinkHub.PROTO_MM }
+                    DeviceRow(!pe.os.contains("windows", true), sv?.label ?: pe.name, "$ip · ${pe.os.ifEmpty { "?" }}" + (if (pe.name.startsWith("micmask", true)) " · MicMask" else ""),
+                        if (pe.online) tr("在线") else null, enabled = !ls.txOn && pe.online, active = ls.txOn && ls.txTarget == (sv?.label ?: pe.name),
+                        onClick = { connectTo(ip, MmLink.DEFAULT_PORT, sv?.label ?: pe.name, sv?.id ?: "", sv?.code ?: "") })
+                }
             }
 
             // 手动连接（自有协议可扫码）
@@ -387,6 +412,17 @@ private fun LinkRecvCard(st: UiState) {
     Card(Modifier.fillMaxWidth().padding(LinkPad)) {
         SwitchPreference(checked = ls.rxOn, onCheckedChange = { if (it) LinkHub.startReceive() else LinkHub.stopReceive() }, title = tr("接收"),
             summary = if (st.speakerMode) tr("普通模式只能外放播放，不能注入其他应用") else tr("收到的声音替代麦克风送进目标应用"))
+        // 第 5 轮 推理节点（强机侧）：连到本机「接收」的手机请求代为变声时，用本机当前音色推理后在同一连接回传
+        if (mm) {
+            var load by remember { mutableStateOf("") }
+            LaunchedEffect(ls.vcNode) { while (ls.vcNode) { load = LinkHub.loadText(); kotlinx.coroutines.delay(2000) } }
+            SwitchPreference(checked = ls.vcNode, onCheckedChange = { LinkHub.setVcNode(it) }, title = tr("为对方变声"),
+                summary = when {
+                    !ls.vcNode -> tr("把本机当推理节点：配对过的手机打开「请对方代为变声」后，用本机当前音色替它变声并传回（需要打开「接收」）")
+                    ls.vcServing.isNotEmpty() -> tr("正在为「{0}」变声 · {1}", ls.vcServing, ls.vcNodeLine.ifEmpty { load })
+                    else -> (if (ls.rxOn) tr("等待对方请求") else tr("请同时打开下面的「接收」")) + (if (ls.vcNodeLine.isNotEmpty()) " · " + ls.vcNodeLine else "") + (if (load.isNotEmpty()) " · $load" else "")
+                })
+        }
         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (ls.rxOn) {
                 if (ls.rxPeer != null) StatusLine(2, tr("已连接 {0}", ls.rxPeer!!), buildList {
@@ -522,3 +558,75 @@ private fun DeviceNameDialog(onDismiss: () -> Unit) {
     }
 }
 
+
+
+// ------------------------------------------------------------------ 设置 › 远程连接（Tailscale，实验）（第 5 轮，同电脑版）
+
+/** 设置页：开关 → 首次说明（条款 / 隐私 / 商标）→ 下载插件（进度）→ 浏览器登录 → 显示 tailnet 地址；登出并删除插件 */
+@Composable
+internal fun TailscaleSetting() {
+    val ctx = LocalContext.current
+    val ts by LinkTailscale.state.collectAsStateWithLifecycle()
+    var asking by remember { mutableStateOf(false) }
+    val summary = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    val primary = MiuixTheme.colorScheme.primary
+    fun open(u: String) = runCatching { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        .onFailure { toast(ctx, tr("没有可用的浏览器")) }
+    Card(Modifier.fillMaxWidth().padding(LinkPad)) {
+        SwitchPreference(checked = ts.enabled || asking, onCheckedChange = { on ->
+            if (on) { if (!LinkTailscale.supported()) toast(ctx, tr("这台手机不是 64 位 arm64，插件没有对应版本")) else if (LinkTailscale.consented) LinkTailscale.enable() else asking = true }
+            else { asking = false; LinkTailscale.disable() }
+        }, title = tr("通过 Tailscale 远程连接"),
+            summary = tr("两台设备不在同一网络（4G ↔ 家里 Wi-Fi）时也能传音。需要下载插件（不随安装包附带）并登录 Tailscale 账号或自建 Headscale；同一 Wi-Fi 下仍走直连。"))
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (asking) {
+                Text(tr("开启前请了解"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                listOf(
+                    tr("· 插件从 GitHub 发布页在线下载（大小以清单为准，下载时显示；国内会自动测速选镜像），按清单里的 SHA-256 校验后加载；不开就不下载、不联网。"),
+                    tr("· 控制服务器（Tailscale 公司或你的 Headscale）会知道账号、设备名、系统、tailnet 地址、公网地址和在线状态；声音内容端到端加密（WireGuard + MicMask 自身加密），中继也看不到。"),
+                    tr("· 遥测默认关闭：不向 log.tailscale.com 上传日志。节点在 App 进程里运行，App 被系统冻结或关掉时远程连接会断开。"),
+                    tr("· 使用 Tailscale 托管服务即表示同意其服务条款与隐私政策。Tailscale 是 Tailscale Inc. 的商标，本功能不是 Tailscale 官方产品。"),
+                ).forEach { Text(it, fontSize = 13.sp, color = summary) }
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text(tr("服务条款"), fontSize = 14.sp, color = primary, modifier = Modifier.clickable { open(LinkTailscale.TERMS) })
+                    Text(tr("隐私政策"), fontSize = 14.sp, color = primary, modifier = Modifier.clickable { open(LinkTailscale.PRIVACY) })
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TextButton(tr("取消"), onClick = { asking = false }, modifier = Modifier.weight(1f))
+                    TextButton(tr("同意并开启"), onClick = { asking = false; LinkTailscale.setConsented(true); LinkTailscale.enable() }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+                }
+            }
+            if (ts.enabled) {
+                val c = when (ts.phase) { LinkTailscale.ERROR -> MiuixTheme.colorScheme.error; LinkTailscale.RUNNING -> primary; else -> summary }
+                Text(when (ts.phase) {
+                    LinkTailscale.RUNNING -> tr("在线 · tailnet {0}", ts.tailnet.ifEmpty { "?" })
+                    LinkTailscale.ERROR -> tr("出错：{0}", ts.message)
+                    else -> ts.message.ifEmpty { tr("准备中…") }
+                }, fontSize = 14.sp, color = c)
+                if (ts.phase == LinkTailscale.DOWNLOADING && ts.progress >= 0f) Text(tr("已下载 {0}%", (ts.progress * 100).toInt()), fontSize = 13.sp, color = summary)
+                ts.loginUrl?.let { u ->
+                    TextButton(tr("在浏览器中登录"), onClick = { open(u) }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
+                    Text(tr("登录完成后这里会自动变成「在线」。也可以复制网址到别的设备上登录（点这里复制）"), fontSize = 13.sp, color = summary,
+                        modifier = Modifier.clickable { copyText(ctx, u, tr("登录网址已复制")) })
+                }
+                if (ts.phase == LinkTailscale.RUNNING) {
+                    ts.ips.forEach { ip -> Text("$ip  ·  Tailscale", fontSize = 13.sp, color = summary, fontFamily = FontFamily.Monospace, modifier = Modifier.clickable { copyText(ctx, ip, tr("地址已复制")) }) }
+                    if (ts.selfName.isNotEmpty()) Text(ts.selfName, fontSize = 13.sp, color = summary, fontFamily = FontFamily.Monospace)
+                    Text(tr("tailnet 地址已并入传音页的「本机地址」和二维码；发送时可在「Tailscale 里的设备」里直接选。"), fontSize = 13.sp, color = summary)
+                    if (ts.health.isNotEmpty()) Text(tr("提示：{0}", ts.health.joinToString("；")), fontSize = 13.sp, color = summary)
+                }
+                if (ts.phase == LinkTailscale.ERROR || ts.phase == LinkTailscale.NOT_PUBLISHED)
+                    Text(tr("重试"), fontSize = 14.sp, color = primary, modifier = Modifier.clickable { LinkTailscale.enable() })
+            }
+            var ctl by remember { mutableStateOf(LinkTailscale.controlUrl) }
+            TextField(value = ctl, onValueChange = { ctl = it.trim().take(200) }, label = tr("控制服务器（留空 = Tailscale；自建 Headscale 填 https://…）"), singleLine = true, modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+            if (ctl != LinkTailscale.controlUrl) Text(tr("保存（重新打开开关后生效）"), fontSize = 14.sp, color = primary, modifier = Modifier.clickable { LinkTailscale.setControlUrl(ctl); toast(ctx, tr("已保存")) })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (ts.pluginVersion.isNotEmpty()) Text(tr("插件 {0} · 遥测上传：关", ts.pluginVersion), fontSize = 13.sp, color = summary)
+                Spacer(Modifier.weight(1f))
+                Text(tr("登出并删除插件"), fontSize = 14.sp, color = primary, modifier = Modifier.clickable { LinkTailscale.logoutAndRemove(); asking = false })
+            }
+        }
+    }
+}

@@ -199,7 +199,7 @@ object Updater {
         res
     }
 
-    private suspend fun mirrorCandidates(ctx: Context): List<String> {
+    internal suspend fun mirrorCandidates(ctx: Context): List<String> {
         val sp = Prefs.main(ctx)
         val fetched = withTimeoutOrNull(7000) {
             runCatching {
@@ -316,7 +316,7 @@ object Updater {
         bases.map { b -> async(Dispatchers.IO) { f(b) } }.awaitAll()
     }
 
-    private suspend fun plan(ctx: Context, gh: String): List<String?> {
+    internal suspend fun plan(ctx: Context, gh: String): List<String?> {
         val users = userMirrors(ctx)
         if (users.isNotEmpty()) return users + listOf(null)
         if (mode(ctx) == 1) return listOf(null)

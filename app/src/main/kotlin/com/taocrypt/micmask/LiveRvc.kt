@@ -295,6 +295,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var dropped = 0L; private set
     /** 最近一块真实推理的端到端延迟，静音块按它延后送出 */
     @Volatile private var lastLagMs = 0L
+    /** 最近一块从输入可用到输出的延迟（ms，含块长与推理）；传音推理节点上报用（第 5 轮） */
+    val lagMs: Long get() = lastLagMs
     private var blkSeq = 0L
     private var gated = 0L
     /** 拖尾剩余块数（只在 featExec 单线程里读写） */

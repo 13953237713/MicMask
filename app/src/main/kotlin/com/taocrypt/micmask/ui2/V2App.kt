@@ -1720,6 +1720,15 @@ private fun LazyListScope.settingsPage(vm: MainViewModel, st: UiState, open: (St
             if (!f) RepoSetting(vm, st)
         }
     }
+    item {
+        // 第 5 轮：远程连接（Tailscale，实验），同电脑版设置
+        var f by rememberFold("ts")
+        val tsu by com.taocrypt.micmask.link.LinkTailscale.state.collectAsStateWithLifecycle()
+        Column {
+            FoldTitle("ts", tr("远程连接（Tailscale，实验）"), if (!tsu.enabled) tr("已关") else if (tsu.phase == com.taocrypt.micmask.link.LinkTailscale.RUNNING) tr("在线") else tr("已开"), f) { f = it }
+            if (!f) TailscaleSetting()
+        }
+    }
     item { SmallTitle(tr("其他")) }
     item {
         Card(Modifier.fillMaxWidth().padding(PagePad)) {

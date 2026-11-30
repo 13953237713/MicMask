@@ -320,6 +320,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     init {
         // 传音：接收端注入沿用实时变声的目标应用与录音源
         com.taocrypt.micmask.link.LinkHub.init(ctx)
+        com.taocrypt.micmask.link.LinkHub.vcEngineFactory = { linkVcEngine() }
         com.taocrypt.micmask.link.LinkHub.targetProvider = {
             liveTarget() to (if (_state.value.liveAec) android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION else android.media.MediaRecorder.AudioSource.MIC)
         }
@@ -785,6 +786,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 当前是否走外放模式（无 Shizuku 授权） */
     fun speakerMode(): Boolean = !com.taocrypt.micmask.inject.MicInjector.shizukuGranted().also { g ->
         if (_state.value.speakerMode == g) _state.value = _state.value.copy(speakerMode = !g)
+    }
+
+    // ---------------- 传音「为对方变声」（第 5 轮推理节点）----------------
+    /**
+     * App 进程里按当前音色与 AI 设置跑一份流式 RVC（同录播的 clipEngine 做法），输入是对方发来的原声，输出交给 LinkHub 匀速回传。
+     * 没有音色时返回 null。每次请求新建一个引擎，结束时释放（不常驻内存）。
+     */
+    private fun linkVcEngine(): com.taocrypt.micmask.link.LinkHub.VcEngine? {
+        val voice = ModelStore.currentVoice(ctx) ?: return null
+        val tu = _state.value
+        val e = LiveRvc { canon -> ModelStore.locate(ctx, if (canon.startsWith(ModelStore.DEFAULT_VOICE + "_stream")) ModelStore.voiceFile(voice, canon) else canon) }
+        e.pickCache = File(ctx.filesDir, "pick_node_$voice.txt")
+        e.tune(tu.aiTier, tu.aiGate, tu.aiFeatTh, tu.aiSynTh); e.setVocoder(aiTuneVoc())
+        e.indexRate = aiIndex(); e.rmsFollow = aiRms(); e.formant = aiFormant(); e.phaseLock = aiPhaseLock()
+        e.semis = prefs.getFloat("ai_semis", 0f).toInt()
+        return object : com.taocrypt.micmask.link.LinkHub.VcEngine {
+            private val inq = java.util.ArrayDeque<ShortArray>()
+            private var inN = 0
+            @Volatile private var blk = 300
+            @Volatile private var started = false
+            override val voice: String = voice
+            override val lagMs: Int get() = e.lagMs.toInt()
+            override val blockMs: Int get() = blk
+            override fun start(onStage: (String) -> Unit, out: (ShortArray) -> Unit) {
+                e.onConfig = { b -> blk = b }
+                e.io = object : LiveRvc.Io {
+                    override fun pull(max: Int): ShortArray = synchronized(inq) {
+                        if (inN == 0) return ShortArray(0)
+                        val n = minOf(max, inN); val o = ShortArray(n); var k = 0
+                        while (k < n) { val h = inq.peekFirst() ?: break
+                            val m = minOf(h.size, n - k); System.arraycopy(h, 0, o, k, m); k += m
+                            if (m == h.size) inq.removeFirst() else { inq.removeFirst(); inq.addFirst(h.copyOfRange(m, h.size)) } }
+                        inN -= k; if (k == n) o else o.copyOf(k)
+                    }
+                    override fun push(pcm: ShortArray) = out(pcm)
+                }
+                e.load({ m -> onStage(m) })
+                blk = e.BLOCK * 10
+                synchronized(inq) { inq.clear(); inN = 0 }   // 加载期间攒的原声丢掉，从现在开始实时处理
+                started = true
+                e.start()
+                L.i("传音：为对方变声 引擎开始：音色 $voice 档位 ${tu.aiTier} 块 ${blk}ms ${e.benchSummary}")
+            }
+            override fun feed(pcm: ShortArray) { if (!started) return; synchronized(inq) { inq.addLast(pcm.copyOf()); inN += pcm.size; while (inN > LiveRvc.SR) inN -= inq.removeFirst().size } }
+            override fun stop() { started = false; runCatching { e.stop() }; runCatching { e.release() } }
+        }
     }
 
     // ---------------- 录播（外放模式）：按住录一句 → 松手转换 → 设为悬浮球待发送 ----------------
