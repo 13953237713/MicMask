@@ -50,6 +50,33 @@ class TsService : Service() {
             Os.dup2(fd, 2)
             Os.close(fd)
         }
+        prepareGoEnv()
+    }
+
+    /**
+     * 第 6 轮（alpha.17 实测：每次 start 都 panic「no safe place found to store log state」，logpolicy.LogsDir）：
+     * Android 上没有 HOME / XDG 目录、工作目录是 /，tailscale 找不到放日志状态的地方。
+     *  1. 设环境变量 TS_LOGS_DIR / HOME / XDG_CACHE_HOME / XDG_CONFIG_HOME / TMPDIR（目录先建好）。注意：Go c-shared 在 Android 上
+     *     运行时只拿到一个空的 envp（rt0_android_lib），这些变量对 0.1.0 插件的 os.Getenv 不可见；插件侧补丁会在 doStart 里自己补，
+     *     这里先设好给以后的插件 / 子进程用；
+     *  2. 真正让 0.1.0 不再 panic 的是 chdir：LogsDir 在拿不到 TS_LOGS_DIR、UserCacheDir 时用「当前目录（不是 /）」。
+     *     加载插件前用 App 自带的原生库（libmicmask_vocoder，只依赖 liblog）把 :ts 进程的工作目录改到 files/plugins/tailscale/logs。
+     */
+    private fun prepareGoEnv() {
+        val err = File(filesDir, "logs/tailscale-stderr.log")
+        fun note(m: String) = runCatching { err.appendText("[MicMask] $m\n") }
+        runCatching {
+            val base = File(filesDir, "plugins/tailscale").apply { mkdirs() }
+            val logs = File(base, "logs").apply { mkdirs() }
+            val cache = File(cacheDir, "tailscale").apply { mkdirs() }
+            val conf = File(base, "config").apply { mkdirs() }
+            val tmp = File(cacheDir, "tailscale/tmp").apply { mkdirs() }
+            Os.setenv("TS_LOGS_DIR", logs.path, true); Os.setenv("HOME", base.path, true)
+            Os.setenv("XDG_CACHE_HOME", cache.path, true); Os.setenv("XDG_CONFIG_HOME", conf.path, true); Os.setenv("TMPDIR", tmp.path, true)
+            System.loadLibrary("micmask_vocoder")
+            val r = TsProc.chdir(logs.path)
+            note(if (r == 0) "工作目录 → ${TsProc.getcwd()}（logpolicy 回退用）；已设 TS_LOGS_DIR=${logs.path} HOME=${base.path}" else "chdir 失败 errno=${-r}")
+        }.onFailure { note("准备插件环境失败：${it.javaClass.simpleName}: ${it.message}") }
     }
 
     private val binder = object : Binder() {
@@ -100,6 +127,30 @@ class TsService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
+}
+
+/** :ts 进程的小工具（JNI 在 libmicmask_vocoder 的 proc/jni_proc.cpp） */
+object TsProc {
+    /** 0 = 成功，否则 −errno */
+    @JvmStatic external fun chdir(path: String): Int
+    @JvmStatic external fun getcwd(): String?
+
+    /**
+     * 读 tailscale-stderr.log 里最后一次 :ts 进程启动之后的崩溃原因（Go 的 `panic: …` / `fatal error: …` 行，带上第一处 tailscale 源码位置）。
+     * 没有返回 null。主进程在插件进程意外退出时显示具体原因。
+     */
+    fun lastPanic(filesDir: File): String? = runCatching {
+        val f = File(filesDir, "logs/tailscale-stderr.log")
+        if (!f.exists()) return null
+        val text = f.readText().let { it.substring(maxOf(0, it.length - 64 * 1024)) }
+        val seg = text.substringAfterLast("===== :ts 进程启动")
+        val lines = seg.lines()
+        val i = lines.indexOfLast { it.startsWith("panic: ") || it.startsWith("fatal error: ") }
+        if (i < 0) return null
+        val msg = lines[i].trim()
+        val at = lines.drop(i + 1).firstOrNull { it.trim().startsWith("tailscale.com") && it.contains(".go:") }?.trim()?.substringBefore(" +")?.substringAfterLast('/')
+        if (at != null) "$msg（$at）" else msg
+    }.getOrNull()
 }
 
 /**

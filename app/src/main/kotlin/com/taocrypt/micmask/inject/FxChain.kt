@@ -158,8 +158,25 @@ class FxChain(private val sr: Int = 48000) {
                 s = s * (1f - rev * 0.35f) + acc * rev * 0.9f
             }
             s *= outG
-            x[i] = if (s > 0.98f || s < -0.98f) tanh(s) else s // 软限幅
+            // 快速起音峰值限幅（约 0.5 ms 起音 / 80 ms 释放，天花板 0.9）：大增益时先把包络压住，
+            // 再过平滑软限幅；不再在 0.98 处从线性跳到 tanh（原写法 0.98→0.75 的跳变会出咔嗒）
+            val a = abs(s)
+            limEnv = if (a > limEnv) a + (limEnv - a) * limAtk else a + (limEnv - a) * limRel
+            val tg = if (limEnv > LIM_CEIL) LIM_CEIL / limEnv else 1f
+            limG = if (tg < limG) tg + (limG - tg) * limAtk else tg + (limG - tg) * limRel
+            x[i] = softClip(s * limG)
         }
+    }
+
+    // ---- 输出限幅 ----
+    private var limEnv = 0f; private var limG = 1f
+    private val limAtk = exp(-1f / (0.0005f * sr)); private val limRel = exp(-1f / (0.08f * sr))
+    private val LIM_CEIL = 0.9f
+    /** 平滑软限幅：|s|≤0.8 线性；以上用 tanh 连续过渡（拐点处值与斜率都连续），渐近 1.0 */
+    private fun softClip(s: Float): Float {
+        val a = abs(s); if (a <= 0.8f) return s
+        val y = 0.8f + 0.2f * tanh((a - 0.8f) / 0.2f)
+        return if (s < 0f) -y else y
     }
 
     private fun tap(b: FloatArray, w: Int, d: Float): Float {

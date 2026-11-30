@@ -14,7 +14,7 @@ data class RvcConfig(
     /** 输出采样率。net_g 固定输出 40k，如需其它采样率由上层再重采样 */
     val outSampleRate: Int = 40000,
     /** 变调半音数（RVC 的 f0_up_key） */
-    val pitchShift: Int = 0,
+    val pitchShift: Float = 0f,
     /** 检索特征混合比例（index_rate），0 = 不用 index */
     val indexRate: Float = 0.3f,
     /** 无声段回落权重，<0.5 才会启用保护混合 */

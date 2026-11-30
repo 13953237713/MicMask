@@ -16,10 +16,10 @@ import com.taocrypt.micmask.inject.MicInjector
 class LiveService : Service() {
 
     companion object {
-        private var pending: Pair<Triple<String, Int, (String) -> Unit>, Int>? = null
+        private var pending: Pair<Triple<String, Float, (String) -> Unit>, Int>? = null
         private const val CH = "micmask_live"
 
-        fun start(ctx: Context, target: String, semis: Int, source: Int, status: (String) -> Unit) {
+        fun start(ctx: Context, target: String, semis: Float, source: Int, status: (String) -> Unit) {
             pending = Triple(target, semis, status) to source
             ctx.startForegroundService(Intent(ctx, LiveService::class.java))
         }
@@ -134,7 +134,7 @@ class LiveService : Service() {
                 val err = MicInjector.sendLiveModels(applicationContext, names)
                 if (err != null) throw IllegalStateException(tr("传模型失败：{0}", err))
                 // 推理放在 shell 进程里跑：App 切到后台会被系统降频/冻结（日志里出现过 11~28 s 停顿），shell 进程不会
-                MicInjector.startLive(applicationContext, target, semis.toFloat(),
+                MicInjector.startLive(applicationContext, target, semis,
                     source, external = true,
                     primeMs = 380, rvcInShell = true) { msg ->
                     status(msg)

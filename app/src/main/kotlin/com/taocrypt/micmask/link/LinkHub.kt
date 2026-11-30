@@ -92,6 +92,28 @@ data class LinkState(
     val vcServing: String = "",
     /** 强机：节点状态（加载中 / 推理耗时 / 出错） */
     val vcNodeLine: String = "",
+    // 第 6 轮
+    /** 端到端延迟（ms，−1 = 未知）与来源说明：代为变声 = 打点实测；传音发送 = 监听流往返或对端估计；接收 = 本机估计 */
+    val e2eMs: Int = -1,
+    val e2eSrc: String = "",
+    /** 代为变声：各段耗时一行（上行 / 凑块 / 推理 / 回传缓冲 / 下行） */
+    val vcSegLine: String = "",
+    /** 发送 / 接收连接的加密状态（空 = 没连接）："已加密" / "未加密（Tailscale 隧道内）" */
+    val txCrypto: String = "",
+    val rxCrypto: String = "",
+    /** 连接经隧道但仍加密、用户没开「隧道内不加密」时的提示 */
+    val tunnelHint: String = "",
+    val plainOn: Boolean = false,
+    /** 耳返：模式（LinkMonitor.MODE_*）、来源说明、延迟 */
+    val monMode: Int = 0,
+    val monSrc: String = "",
+    val monMs: Int = -1,
+    val jitterMs: Float = 0f,
+    val overlay: Boolean = false,
+    /** 强机：降噪（0 跟随本机 1 开 2 关）、静音不推理、用对方声纹 */
+    val vcNodeDn: Int = 0,
+    val vcNodeGate: Boolean = true,
+    val vcNodeVp: Boolean = true,
     // 本机
     val name: String = "",
     val ips: List<String> = emptyList(),
@@ -227,7 +249,10 @@ object LinkHub {
         app = ctx.applicationContext
         proto = prefs()?.getInt("link_proto", PROTO_MM)?.takeIf { it == PROTO_MM || it == PROTO_MICYOU } ?: PROTO_MM
         upd { it.copy(name = deviceName(), proto = proto, code = if (proto == PROTO_MM) pairCode() else "", saved = loadSaved(), auto = autoOn(),
-            vcRemote = prefs()?.getBoolean("link_vc_req", false) ?: false, vcNode = prefs()?.getBoolean("link_vc_node", false) ?: false) }
+            vcRemote = prefs()?.getBoolean("link_vc_req", false) ?: false, vcNode = prefs()?.getBoolean("link_vc_node", false) ?: false,
+            plainOn = plainOn(), monMode = monMode(), overlay = prefs()?.getBoolean("link_overlay", false) ?: false,
+            vcNodeDn = prefs()?.getInt("link_vc_dn", 0) ?: 0, vcNodeGate = prefs()?.getBoolean("link_vc_gate", true) ?: true, vcNodeVp = prefs()?.getBoolean("link_vc_vp", true) ?: true) }
+        LinkMonitor.mode = monMode()
         // 远程连接（Tailscale，实验，第 5 轮）：上次开着且插件已下载 → 后台启动节点
         runCatching { LinkTailscale.init(ctx) }.onFailure { L.w("传音：Tailscale 初始化失败：${it.message}") }
     }
@@ -433,10 +458,14 @@ object LinkHub {
     fun setCodecPref(v: Int) { prefs()?.edit()?.putInt("link_codec", v)?.apply() }
 
     private fun mmCfg(intent: Int) = MmLinkConfig(deviceId(), deviceName(), "android", intent,
-        if (codecPref() == 1) MmLink.CODEC_PCM16 else MmLink.CODEC_OPUS, followPeerCodec = true)
+        if (codecPref() == 1) MmLink.CODEC_PCM16 else MmLink.CODEC_OPUS, followPeerCodec = true, plainInTunnel = plainOn(), extraCaps = MmLink.CAP_MON)
 
     /** 发送连接的意图：发；「接收」也开着（自有协议）时同时声明收——对端若也在发，可以直接在这条连接上回传（同一条会话双向） */
-    private fun txIntent() = MmLink.CAP_SEND or (if ((rxRun && rxProto == PROTO_MM) || vcRemoteOn()) MmLink.CAP_RECV else 0) or (if (vcRemoteOn()) MmLink.CAP_VC_REQ else 0)
+    private fun txIntent() = MmLink.CAP_SEND or (if ((rxRun && rxProto == PROTO_MM) || vcRemoteOn()) MmLink.CAP_RECV else 0) or (if (vcRemoteOn()) MmLink.CAP_VC_REQ else 0) or
+        (if (monWanted()) MmLink.CAP_MON_REQ else 0)
+    /** 第 6 轮：本机发的不是变声输出（没在本机变声）、也不是代为变声（那个本来就回传）时，请对方回传监听流当耳返 */
+    private fun monWanted() = LinkMonitor.mode != LinkMonitor.MODE_OFF && !vcRemoteOn() && txSrcNow != "tap"
+    @Volatile private var txSrcNow = ""
 
     /** 「接收」开关变化时同步到正在发送的连接（重发 CAPS） */
     private fun syncTxIntent() { ((client as? MmTx)?.s)?.takeIf { !it.closed }?.updateIntent(txIntent()) }
@@ -584,6 +613,7 @@ object LinkHub {
         val on = _state.value.txOn || _state.value.rxOn
         holdWifi(on); holdWake(on)
         if (on) LinkService.start(c) else LinkService.stop(c)
+        LinkOverlayService.sync(c)
     }
 
     // ================================================================= 发送
@@ -761,7 +791,17 @@ object LinkHub {
                 if (p == PROTO_MM) {
                     val ses = MmLinkClient.connect(host, port, mmCfg(txIntent()), code, tcpOnly, object : MmSessionListener {
                         // 同一条会话双向：本机「接收」开着时，对端在这条连接上发来的音频按接收处理
-                        override fun onPcm(s: MmSession, pcm: ShortArray) = onRxPcmFrom(pcm, s)
+                        override fun onPcm(s: MmSession, pcm: ShortArray) {
+                            // 代为变声：回传的是本机说话的变声结果 → 打点记「收到」、当耳返（以前只注入不耳返，远程时听不到自己）
+                            if (s.peerCaps?.vcNode == true && vcRemoteOn()) {
+                                val now = System.currentTimeMillis()
+                                vcTiming.onRx(s.rxPos, now)
+                                LinkMonitor.remote(pcm, LinkMonitor.SRC_VC, vcTiming.currentMs(now), s.jitterMs, !s.rxViaUdp)
+                            }
+                            onRxPcmFrom(pcm, s)
+                        }
+                        override fun onVcMark(s: MmSession, m: MmVcMark) { if (m.kind == 1) vcTiming.onReply(m, System.currentTimeMillis()) }
+                        override fun onMonitor(s: MmSession, pcm: ShortArray, originTs: Int) = LinkMonitor.remote(pcm, LinkMonitor.SRC_MON, s.monLatencyMs, s.jitterMs, !s.udpTx)
                     }, { L.i("传音：发送 $it") }, cto, if (remote) 8000 else 5000)
                     ses.localBufMs = { _state.value.rxBufMs }
                     onTxConnected(t, ses, p)
@@ -788,6 +828,7 @@ object LinkHub {
             var lastWant = ""
             var shortReads = 0L
             var txDropped = 0L
+            var lastUiTick = 0L
             while (txRun && !cl.closed) {
                 // 音源（2.1.1-alpha.13 明确）：
                 //  - 传音接收正在注入（shell 的输出是对方的声音）→ 取 shell 录到的真麦（tapmic），绝不取注入前输出，否则会把收到的声音发回去形成回环；
@@ -804,6 +845,7 @@ object LinkHub {
                         L.i(if (missing) "传音：代为变声 对方「${mses?.peerName ?: t.label}」没开「为对方变声」（或版本过旧），暂不发原声" else "传音：代为变声 对方已开「为对方变声」，开始发原声")
                     }
                     if (missing) {
+                        mses?.txHook = null
                         rec?.let { runCatching { it.stop() }; it.release() }; rec = null
                         if (src == "tap" || src == "tapmic") { MicInjector.linkTap(false); MicInjector.linkTapMic(false); tapOn = false }
                         src = ""
@@ -811,8 +853,20 @@ object LinkHub {
                         vcStatTick(mses, now0 = System.currentTimeMillis())
                         continue
                     }
+                    if (mses != null && mses.txHook == null) {
+                        // 第 6 轮：端到端打点（约每 200 ms 一个）+ 把本机的声纹门限参数交给节点（节点在推理前用它过滤旁人）
+                        vcTiming.reset()
+                        mses.txHook = { pos, t -> vcTiming.onSend(pos, t)?.let { mk -> mses.sendVcMark(mk) } }
+                        val vp = runCatching { vcVoiceprint?.invoke() }.getOrNull()
+                        mses.sendVcVp(vp ?: MmVcVp(false, 0f, FloatArray(0)))
+                        L.i("传音：代为变声 开始打点；声纹门限参数${if (vp?.on == true) "已发给对方（阈值 ${"%.2f".format(vp.thr)}）" else "：本机没开声纹门限，不发"}")
+                    }
                     vcStatTick(mses, System.currentTimeMillis())
-                } else if (_state.value.vcPeerMissing) upd { it.copy(vcPeerMissing = false, vcPeer = "") }
+                } else {
+                    if (mses?.txHook != null) mses.txHook = null
+                    if (_state.value.vcPeerMissing) upd { it.copy(vcPeerMissing = false, vcPeer = "") }
+                }
+                if (src != txSrcNow) { txSrcNow = src; LinkMonitor.shellActive(src == "tap"); syncTxIntent() }
                 // phone15：接收注入中、而这条发送是自动连接发起的 → 暂停（hold）：不取真麦、不开 App 麦，只发空帧保活（同一连接双向的回传还要靠这条连接）
                 val hold = rxLive && !txManual && !vcReq
                 val want = when { hold -> "hold"; vcReq && MicInjector.liveOn -> "tapmic"; rxLive && MicInjector.liveOn -> "tapmic"; MicInjector.liveOn && !rxLive -> "tap"; else -> "" }
@@ -853,6 +907,7 @@ object LinkHub {
                     val keep = SR * 40 / 1000
                     if (p.size > SR * 120 / 1000) { txDropped += p.size - keep; cl.send(p, p.size - keep, keep) }
                     else if (p.isNotEmpty()) cl.send(p) else cl.send(p, 0, 0)
+                    if (src == "tapmic" && p.isNotEmpty()) LinkMonitor.local(p, maxOf(0, p.size - keep), minOf(p.size, keep))
                     Thread.sleep(10)
                 } else if (micYield) {
                     // 变声马上开始：先不录，等 liveOn 再切到取点（最多 5 s）
@@ -870,13 +925,14 @@ object LinkHub {
                         L.i("传音：音源 → 原始麦克风（App 录音，未开变声）")
                     }
                     val k = rec.read(buf, 0, buf.size)
-                    if (k > 0) cl.send(buf, 0, k) else Thread.sleep(5)
+                    if (k > 0) { cl.send(buf, 0, k); LinkMonitor.local(buf, 0, k) } else Thread.sleep(5)
                 }
                 val now = System.currentTimeMillis()
                 if (now - lastStat >= (if (firstLog) 5000 else 10000)) {
                     val dt = (now - lastStat).coerceAtLeast(1)
                     val kbps = ((cl.sentBytes - lastBytes) * 8 / dt).toInt()
                     upd { it.copy(txPackets = cl.sentPackets, txKbps = kbps, txRtt = cl.rttMs, txPeerLoss = cl.peerLoss ?: -1f, txPeerLatency = cl.peerLatency ?: -1, txCodec = cl.codec, txTransport = cl.transport) }
+                    mses?.let { m -> if (m.plainAllowed || m.plain) L.i("传音：发送 加密状态：${cryptoText(m)}") }
                     L.i("传音：发送 → $host:$port（${cl.transport}，${if (p == PROTO_MM) "自有协议 ${cl.codec}" else "MicYou PCM"}）音源=${when (src) { "tap" -> "变声输出"; "tapmic" -> "真麦（注入服务取，接收注入中）"; else -> "原始麦克风" }} 包 ${cl.sentPackets}（+${cl.sentPackets - lastPk}）" +
                         " 码率 $kbps kbps RTT ${cl.rttMs}ms 本端丢弃积压 ${txDropped * 1000 / SR}ms" + (if (cl.peerLoss != null) " | 对端统计 丢包 ${"%.1f".format(cl.peerLoss!! * 100)}% 抖动 ${"%.1f".format(cl.peerJitter ?: 0f)}ms 延迟估计 ${cl.peerLatency}ms" else " | 对端未回统计"))
                     lastStat = now; lastPk = cl.sentPackets; lastBytes = cl.sentBytes; firstLog = false
@@ -884,6 +940,7 @@ object LinkHub {
                     upd { it.copy(txPackets = cl.sentPackets, txRtt = cl.rttMs, txPeerLoss = cl.peerLoss ?: -1f, txPeerLatency = cl.peerLatency ?: -1, txCodec = cl.codec, txTransport = cl.transport,
                         txKbps = if (it.txKbps == 0) ((cl.sentBytes - lastBytes) * 8 / (now - lastStat)).toInt() else it.txKbps) }
                 }
+                if (now - lastUiTick >= 1000) { lastUiTick = now; txUiTick(mses, now) }
             }
             if (cl.closed && txRun) {
                 why = cl.closeReason
@@ -905,6 +962,8 @@ object LinkHub {
             client = null
             rec?.let { runCatching { it.stop() }; it.release() }
             if (tapOn) { MicInjector.linkTap(false); MicInjector.linkTapMic(false) }
+            txSrcNow = ""; LinkMonitor.shellActive(false); LinkMonitor.stop()
+            upd { it.copy(txCrypto = "", e2eMs = if (it.rxOn) it.e2eMs else -1, e2eSrc = if (it.rxOn) it.e2eSrc else "", vcSegLine = "", monSrc = "", monMs = -1, tunnelHint = "") }
         }
         return TxEnd(endMsg, true, retry, why.ifEmpty { endMsg }, System.currentTimeMillis() - connectedAt)
     }
@@ -966,6 +1025,8 @@ object LinkHub {
                         override fun onPcm(s: MmSession, pcm: ShortArray) = onRxPcmFrom(pcm, s)
                         override fun onCaps(s: MmSession, peer: MmCaps) = onRxCaps(s, peer)
                         override fun onClosed(s: MmSession, reason: String) { if (vcNode?.ses === s) stopVcNode(tr("对方已断开")); onRxPeer(null, reason) }
+                        override fun onVcMark(s: MmSession, m: MmVcMark) { if (m.kind == 0) vcNode?.takeIf { it.ses === s }?.timing?.onReq(m, System.currentTimeMillis()) }
+                        override fun onVcVp(s: MmSession, vp: MmVcVp) { peerVp = vp; vcNode?.takeIf { it.ses === s }?.let { applyNodeCfg(it) } }
                     } },
                     onSession = { ses -> ses.localBufMs = { _state.value.rxBufMs }; if (vcNodeOn()) ses.updateIntent(nodeIntent(ses)); onRxPeer("${rememberSender(ses)}（${ses.peerIp.hostAddress}）", "") },
                     log = { L.i("传音：接收 $it") })
@@ -1092,7 +1153,9 @@ object LinkHub {
      */
     private fun onRxPcmFrom(pcm: ShortArray, src: Any) {
         // 推理节点：请求方发来的是原声，交给本机推理后在同一会话回传，不注入 / 不外放
-        vcNode?.let { n -> if (src === n.ses) { n.eng.feed(pcm); n.inFrames++; return } }
+        vcNode?.let { n -> if (src === n.ses) { val t = System.currentTimeMillis(); n.eng.feed(pcm, n.ses.rxPos); n.timing.onIn(n.ses.rxPos, t); n.lastInMs = t; n.inFrames++; return } }
+        // 第 6 轮：发送方请求了监听流（它本机没有变声结果可听）→ 把收到的声音低码率回传给它当耳返
+        if (src is MmSession && src.peerWantsMonitor && pcm.size == MmLink.FRAME) src.sendMonitor(pcm, src.rxPos - MmLink.FRAME)
         // 对方请求的是「代为变声」（发来的是原声）但本机节点没在跑（加载失败 / 忙）：原声不注入、不外放
         if (src is MmSession && src.peerCaps?.vcReq == true) return
         if (!rxRun) return
@@ -1256,7 +1319,9 @@ object LinkHub {
             val lat = if (s.packets > 0) bufMs + (if (rtt >= 0) rtt / 2 else 0) + 10 else -1
             if (rxProto == PROTO_MICYOU && s.opusPackets > 0 && s.opusPackets == s.packets && s.packets % 50 == 0L)
                 upd { it.copy(rxStatus = tr("对方发送的是 Opus 编码，当前版本只支持 PCM（请用 MicMask 发送）")) }
-            upd { it.copy(rxPackets = s.packets, rxLost = s.lost, rxBufMs = bufMs, rxLatency = lat) }
+            val rxSes = (s as? MmRx)?.c
+            upd { it.copy(rxPackets = s.packets, rxLost = s.lost, rxBufMs = bufMs, rxLatency = lat, rxCrypto = rxSes?.let { m -> cryptoText(m) } ?: "",
+                e2eMs = if (it.txOn) it.e2eMs else lat, e2eSrc = if (it.txOn) it.e2eSrc else tr("本机估计"), jitterMs = if (it.txOn) it.jitterMs else s.jitterMs) }
             if (s.peer != null && now - lastLog >= (if (firstLog) 5000 else 10000)) {
                 val total = s.packets + s.lost
                 L.i("传音：接收 ← ${s.peer}（${s.transport.ifEmpty { "?" }}，${if (rxProto == PROTO_MM) "自有协议" else "MicYou"}${s.extra}）包 ${s.packets}（+${s.packets - lastPk}）丢包 ${s.lost}（+${s.lost - lastLost}，" +
@@ -1278,8 +1343,16 @@ object LinkHub {
     interface VcEngine {
         /** 加载模型并开始；阻塞到开始（或抛异常）。[out] 在合成线程回调变声结果 */
         fun start(onStage: (String) -> Unit, out: (ShortArray) -> Unit)
-        fun feed(pcm: ShortArray)
+        /** [endPos] = 这帧结束处在请求方发送流里的样本位置（打点对齐用） */
+        fun feed(pcm: ShortArray, endPos: Int)
         fun stop()
+        /**
+         * 推理前门限（第 6 轮）：[denoise] 输入降噪（本机 TorchGate）；[gateOn] 静音不推理（本机静音门限，静音块直接回静音）；
+         * [vp] 请求方的声纹门限（null / 关 = 不用）。返回生效说明（日志 / 界面）
+         */
+        fun configure(denoise: Boolean, gateOn: Boolean, vp: MmVcVp?): String
+        /** 每块推理完成回调：请求方位置 [inStart, inEnd)、开始 / 结束时刻（毫秒）、是否静音块、这块输出的写入起点（引擎输出计数） */
+        var onBlock: ((inStart: Long, inEnd: Long, t0: Long, t1: Long, gated: Boolean, outW: Long) -> Unit)?
         /** 最近一块从输入到输出的推理延迟（ms） */
         val lagMs: Int
         /** 每块时长（ms） */
@@ -1296,7 +1369,20 @@ object LinkHub {
         @Volatile var inFrames = 0L
         @Volatile var outFrames = 0L
         val t0 = System.currentTimeMillis()
+        /** 第 6 轮：延迟打点、已写入回传缓冲的样本数、最近收到原声的时刻（空闲超时） */
+        val timing = MmVcNodeTiming()
+        @Volatile var written = 0L
+        @Volatile var lastInMs = System.currentTimeMillis()
+        @Volatile var cfgLine = ""
     }
+    /** 请求方最近发来的声纹门限参数（第 6 轮） */
+    @Volatile private var peerVp: MmVcVp? = null
+    /** 弱机：本机的声纹门限参数（MainViewModel 提供；没开 / 没录入返回 null） */
+    @Volatile var vcVoiceprint: (() -> MmVcVp?)? = null
+    /** 弱机：端到端打点（第 6 轮） */
+    private val vcTiming = MmVcTiming()
+    /** 强机：对方超过这么久没发原声就结束节点、释放锁与模型 */
+    const val NODE_IDLE_MS = 60_000L
     @Volatile private var vcNode: VcNode? = null
 
     fun vcNodeOn() = prefs()?.getBoolean("link_vc_node", false) ?: false
@@ -1350,12 +1436,15 @@ object LinkHub {
             return
         }
         val n = VcNode(s, eng); vcNode = n
+        n.timing.reset()
+        holdNode(true, s.peerName)
         Thread({ vcNodeLoop(n) }, "link-vc-node").apply { start() }
     }
 
     private fun stopVcNode(why: String) {
         val n = vcNode ?: return
         vcNode = null; n.run = false
+        holdNode(false, "")
         runCatching { n.ses.sendVc(MmVcStat(MmVcStat.OFF, 0, -1000, 0, 0, n.eng.voice)) }
         upd { it.copy(vcServing = "", vcNodeLine = why) }
         L.i("传音：为对方变声 结束（$why），共收原声 ${n.inFrames * 10 / 1000}s、回传 ${n.outFrames * 10 / 1000}s")
@@ -1374,6 +1463,10 @@ object LinkHub {
                 n.ses.sendVc(st)
                 if (n.state == MmVcStat.RUNNING) upd { it.copy(vcNodeLine = tr("推理 {0} ms · 回传缓冲 {1} ms · CPU {2}% · {3}", st.inferMs, st.bufMs, cpu, tempText(temp, th))) }
                 val now = System.currentTimeMillis()
+                if (n.state == MmVcStat.RUNNING && now - n.lastInMs > NODE_IDLE_MS) {
+                    L.i("传音：为对方变声 空闲超时（「$peer」${NODE_IDLE_MS / 1000}s 没发来原声），结束并释放唤醒锁 / 模型")
+                    stopVcNode(tr("空闲超时：对方 {0} 秒没有发来声音", NODE_IDLE_MS / 1000)); break
+                }
                 if (now - lastLog >= 10_000) {
                     lastLog = now
                     L.i("传音：为对方变声 → 「$peer」状态=${n.state} 音色 ${n.eng.voice} 块 ${n.eng.blockMs}ms 推理延迟 ${st.inferMs}ms 回传缓冲 ${st.bufMs}ms（目标 ${n.out.targetMs}，断流 ${n.out.underruns} 裁剪 ${n.out.trimmedMs}ms 补 ${n.out.insertedMs}ms）" +
@@ -1383,8 +1476,11 @@ object LinkHub {
             }
         }, "link-vc-stat").apply { isDaemon = true; start() }
         try {
-            n.eng.start({ stage -> upd { it.copy(vcNodeLine = stage) } }) { pcm -> n.out.write(pcm) }
+            n.eng.onBlock = { a, b, t0, t1, g, w -> n.timing.onBlock(a, b, t0, t1, g, w) }
+            applyNodeCfg(n)
+            n.eng.start({ stage -> upd { it.copy(vcNodeLine = stage) } }) { pcm -> n.out.write(pcm); n.written += pcm.size }
             n.out.targetMs = n.eng.blockMs + 80
+            n.lastInMs = System.currentTimeMillis()
             n.state = MmVcStat.RUNNING
             L.i("传音：为对方变声 模型就绪（${(System.currentTimeMillis() - n.t0) / 1000.0}s），块 ${n.eng.blockMs}ms，回传缓冲目标 ${n.out.targetMs}ms")
             val f = ShortArray(MmLink.FRAME)
@@ -1392,6 +1488,7 @@ object LinkHub {
             while (n.run && !n.ses.closed) {
                 n.out.read(f, f.size)
                 n.ses.sendPcm(f); n.outFrames++
+                for (mk in n.timing.onSent(n.written - n.out.size(), n.ses.txPos)) n.ses.sendVcMark(mk)
                 next += 10_000_000L
                 val w = next - System.nanoTime()
                 if (w > 0) Thread.sleep(w / 1_000_000, (w % 1_000_000).toInt()) else if (w < -200_000_000L) next = System.nanoTime()
@@ -1434,7 +1531,88 @@ object LinkHub {
             val e2e = 10 + rtt + v.inferMs + v.bufMs + rxBuf
             L.i("传音：代为变声 延迟 估计端到端 ${e2e}ms = 采集 10 + RTT $rtt + 对方推理 ${v.inferMs} + 对方回传缓冲 ${v.bufMs} + 本机接收缓冲 $rxBuf；" +
                 "对方状态=${v.state} 音色 ${v.voice} CPU ${v.cpuPct}% ${tempText(v.tempDeci, v.thermal)}；本机发 ${s.txPackets} 帧 收 ${s.rxPackets} 帧 丢 ${s.rxLost}")
+            // 第 6 轮：打点实测（请求方发出 → 请求方收到回传；不含本机采集 10 ms 与接收 / 注入缓冲）
+            L.i("传音：代为变声 实测 ${vcTiming.summary()}；到目标应用 ≈ 实测 + 采集 10 + 本机接收缓冲 $rxBuf；耳返 ${LinkMonitor.label()} ${LinkMonitor.latencyMs}ms")
         }
+    }
+
+    // ================================================================= 第 6 轮：加密状态、端到端、耳返、节点门限与保活
+
+    /** 隧道内不加密（prefs link_plain，默认关） */
+    fun plainOn() = prefs()?.getBoolean("link_plain", false) ?: false
+    fun setPlain(on: Boolean) {
+        prefs()?.edit()?.putBoolean("link_plain", on)?.apply()
+        upd { it.copy(plainOn = on) }
+        L.i("传音：隧道内不加密 ${if (on) "开（只对经 VPN / tailnet 隧道的连接生效，双方都开才明文）" else "关"}（下次连接生效）")
+    }
+    /** 耳返模式（prefs link_mon；没设过时跟随「实时耳返」开关：开 → 自动，关 → 关） */
+    fun monMode(): Int = prefs()?.let { p -> if (p.contains("link_mon")) p.getInt("link_mon", 0).coerceIn(0, 2) else if (p.getBoolean("monitor", false)) LinkMonitor.MODE_AUTO else LinkMonitor.MODE_OFF } ?: 0
+    fun setMonMode(m: Int) {
+        prefs()?.edit()?.putInt("link_mon", m)?.apply()
+        LinkMonitor.mode = m; if (m == LinkMonitor.MODE_OFF) LinkMonitor.stop()
+        upd { it.copy(monMode = m) }
+        L.i("传音：耳返 → ${when (m) { 1 -> "自动（远端回传优先，没有时本地原声）"; 2 -> "只听远端回传"; else -> "关" }}")
+        syncTxIntent()
+    }
+    fun setOverlay(on: Boolean) { prefs()?.edit()?.putBoolean("link_overlay", on)?.apply(); upd { it.copy(overlay = on) } }
+    fun setVcNodeCfg(dn: Int = _state.value.vcNodeDn, gate: Boolean = _state.value.vcNodeGate, vp: Boolean = _state.value.vcNodeVp) {
+        prefs()?.edit()?.putInt("link_vc_dn", dn)?.putBoolean("link_vc_gate", gate)?.putBoolean("link_vc_vp", vp)?.apply()
+        upd { it.copy(vcNodeDn = dn, vcNodeGate = gate, vcNodeVp = vp) }
+        vcNode?.let { applyNodeCfg(it) }
+    }
+    /** 本机输入降噪设置（MainViewModel 提供，「跟随本机」用） */
+    @Volatile var localDenoise: (() -> Boolean)? = null
+
+    private fun applyNodeCfg(n: VcNode) {
+        val st = _state.value
+        val dn = when (st.vcNodeDn) { 1 -> true; 2 -> false; else -> localDenoise?.invoke() ?: false }
+        val vp = peerVp?.takeIf { st.vcNodeVp && it.on && it.emb.isNotEmpty() }
+        val line = runCatching { n.eng.configure(dn, st.vcNodeGate, vp) }.getOrElse { "配置失败：${it.message}" }
+        n.cfgLine = line
+        L.i("传音：为对方变声 推理前处理：$line")
+    }
+
+    /** 加密状态说明 */
+    fun cryptoText(s: MmSession): String = if (s.plain) tr("未加密（{0} 隧道内）", s.tunnel) else tr("已加密")
+
+    /** 发送侧每秒：加密状态、端到端、耳返 */
+    private fun txUiTick(m: MmSession?, now: Long) {
+        if (m == null) return
+        val vc = vcRemoteOn() && m.peerCaps?.vcNode == true
+        val (e2e, src) = when {
+            vc -> vcTiming.currentMs(now).let { if (it >= 0) (it + 10 + _state.value.rxBufMs) to tr("代为变声实测") else -1 to "" }
+            m.monLatencyMs >= 0 && now - m.lastAudioMs < 3000 -> m.monLatencyMs / 2 + 10 to tr("监听流往返 / 2")
+            else -> (m.peerStats?.latencyMs ?: -1).let { if (it >= 0) (it + 10) to tr("对方估计") else -1 to "" }
+        }
+        val seg = if (vc) vcTiming.window().filter { now - it.atMs < 3000 }.let { w -> if (w.isEmpty()) "" else
+            tr("上行 {0} · 凑块 {1} · 推理 {2} · 回传缓冲 {3} · 下行 {4} ms", mmPct(w.map { it.up }, .5), mmPct(w.map { it.wait }, .5), mmPct(w.map { it.infer }, .5), mmPct(w.map { it.outBuf }, .5), mmPct(w.map { it.down }, .5)) } else ""
+        val hint = if (m.tunnel.isNotEmpty() && !m.plain && !plainOn()) tr("这条连接经 {0} 隧道：可在「高级」打开「隧道内不加密」，省去音频加解密", m.tunnel)
+            else if (plainOn() && m.tunnel.isEmpty()) tr("这条连接不经 VPN 隧道（局域网 / 公网直连），已保持加密") else ""
+        upd { it.copy(txCrypto = cryptoText(m), e2eMs = e2e, e2eSrc = src, vcSegLine = seg, monSrc = if (LinkMonitor.src != LinkMonitor.SRC_NONE) LinkMonitor.label() else "",
+            monMs = LinkMonitor.latencyMs, jitterMs = m.jitterMs, tunnelHint = hint) }
+    }
+
+    @Volatile private var nodeWake: android.os.PowerManager.WakeLock? = null
+    @Volatile private var nodeWifi: WifiManager.WifiLock? = null
+    /**
+     * 强机保活（第 6 轮）：作为节点时另持一把 CPU 唤醒锁 + Wi-Fi 高性能锁（推理与回传不能被休眠打断），并刷新前台服务通知
+     * 「正在为 X 变声」；节点结束（断开、空闲超时、关开关）立即释放。
+     */
+    private fun holdNode(on: Boolean, peer: String) {
+        val c = app ?: return
+        if (on) {
+            runCatching {
+                if (nodeWake == null) nodeWake = (c.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "MicMask:vcnode").apply { setReferenceCounted(false); acquire(4 * 3600_000L) }
+                if (nodeWifi == null) nodeWifi = (c.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+                    .createWifiLock(if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MicMask:vcnode").apply { setReferenceCounted(false); acquire() }
+                L.i("传音：为对方变声 保活：已持有唤醒锁 + Wi-Fi 锁（为「$peer」变声）")
+            }.onFailure { L.w("传音：为对方变声 保活锁失败：${it.message}") }
+        } else {
+            nodeWake?.let { w -> runCatching { if (w.isHeld) w.release() } }; nodeWake = null
+            nodeWifi?.let { w -> runCatching { if (w.isHeld) w.release() } }; nodeWifi = null
+            L.i("传音：为对方变声 保活锁已释放")
+        }
+        LinkService.start(c)   // 刷新通知（正在为 X 变声 / 恢复普通）
     }
 
     private fun tempText(tempDeci: Int, thermal: Int): String =

@@ -529,11 +529,96 @@ fun testVcNode() {
     cli.close(); srv.stop()
 }
 
+/** 第 6 轮 推理节点延迟打点：消息往返 + 两端计时逻辑（模拟：上行 30 ms、凑块 0–300、推理 200、回传缓冲 380、下行 30，节点时钟快 5000 ms） */
+fun testVcTiming() {
+    val m = MmVcMark(1, 7, 1000L, 48000, 2L, 3L, 4L, 5L, 6L, 7L, 96000, 1)
+    check("打点：回应往返", BIn(m.encode()).let { it.u8(); MmVcMark.decode(it) } == m)
+    val q = MmVcMark(0, 9, 123456789L, -5)
+    check("打点：请求往返", BIn(q.encode()).let { it.u8(); MmVcMark.decode(it) } == q)
+    val vp = MmVcVp(true, 0.42f, FloatArray(192) { it / 192f })
+    check("声纹参数往返", BIn(vp.encode()).let { it.u8(); MmVcVp.decode(it) }.let { it.on && it.thr == 0.42f && it.emb.size == 192 && it.emb[191] == 191 / 192f })
+    // 模拟：请求方每 10 ms 发一帧；节点时钟 = 请求方 + 5000
+    val skew = 5000L
+    var nodeNow = 0L
+    val req = MmVcTiming(); val node = MmVcNodeTiming { nodeNow }
+    val block = 14400   // 300 ms 块
+    var written = 0L; var blockStart = 0L
+    val backlog = java.util.ArrayDeque<LongArray>()   // 回传缓冲：[写入位置终点, 可发时刻]
+    var txEnd = 0; var consumed = 0L
+    val repliesToReq = java.util.ArrayDeque<Pair<MmVcMark, Long>>()
+    val rxQ = java.util.ArrayDeque<Pair<Int, Long>>()
+    for (f in 0 until 1500) {
+        val t = f * 10L
+        // 请求方发帧
+        req.onSend(f * 480, t)?.let { mk -> node.onReq(mk, t + 30 + skew) }   // 控制消息上行 30 ms
+        // 节点收到（上行 30 ms）
+        nodeNow = t + 30 + skew
+        node.onIn((f + 1) * 480, nodeNow)
+        if ((f + 1) * 480L - blockStart >= block) {
+            val t0 = nodeNow; val t1 = nodeNow + 200
+            node.onBlock(blockStart, blockStart + block, t0, t1, false, written)
+            written += block; blockStart += block
+            backlog.addLast(longArrayOf(written, t1))
+        }
+        // 节点回传线程：缓冲目标 380 ms 后开始按 10 ms 匀速发
+        if (t >= 900) {
+            consumed += 480; txEnd += 480
+            for (r in node.onSent(consumed, txEnd)) repliesToReq.add(r to (nodeNow - skew + 30))
+            rxQ.add(txEnd to (nodeNow - skew + 30))
+        }
+        while (rxQ.isNotEmpty() && rxQ.first().second <= t) { val (p, tt) = rxQ.removeFirst(); req.onRx(p, tt) }
+        while (repliesToReq.isNotEmpty() && repliesToReq.first().second <= t) { val (r, tt) = repliesToReq.removeFirst(); req.onReply(r, tt) }
+    }
+    val w = req.window()
+    val s = w.lastOrNull()
+    println("  打点汇总：${req.summary()}")
+    check("打点：时钟差按往返估计（≈5000）", kotlin.math.abs(req.theta - skew) <= 2, "theta=${req.theta}")
+    check("打点：有样本且上行 ≈30、推理 =200、下行 ≈30", w.size >= 30 && s != null && kotlin.math.abs(s.up - 30) <= 2 && s.infer == 200 && kotlin.math.abs(s.down - 30) <= 12, "n=${w.size} last=$s")
+    check("打点：合计 = 各段之和", w.all { it.total == it.up + it.wait + it.infer + it.outBuf + it.down })
+}
+
+/** 第 6 轮 不加密协商 + 监听流 */
+fun testPlainAndMonitor() {
+    check("隧道判断：tailnet 地址算隧道、局域网不算", MmNet.tunnelOf(java.net.InetAddress.getByName("100.101.102.103"), null) == "Tailscale" &&
+        MmNet.tunnelOf(java.net.InetAddress.getByName("192.168.1.5"), java.net.InetAddress.getByName("192.168.1.9"), listOf(MmNet.LocalAddr("wlan0", "192.168.1.9", "wifi", "", false))) == "" &&
+        MmNet.tunnelOf(java.net.InetAddress.getByName("10.7.0.2"), java.net.InetAddress.getByName("10.7.0.1"), listOf(MmNet.LocalAddr("wg0", "10.7.0.1", "vpn", "", false))) == "VPN" &&
+        MmNet.tunnelOf(java.net.InetAddress.getByName("127.0.0.1"), null, emptyList(), tsPlugin = false) == "")
+    val pcm0 = tone(480, 6000, 0)
+    val p = MmWire.udpAudioPlain(42, 7, MmAudio(3, 960, MmLink.CODEC_PCM16, MmLink.AF_MON, 480, MmWire.pcmToBytes(pcm0, 0, 480)))
+    val pk = MmWire.udpPeek(p, p.size)
+    check("明文数据报：头与内容", pk == Triple(MmLink.U_AUDIO_PLAIN, 42, 7) && MmWire.udpOpenAudioPlain(p, p.size)!!.let { it.seq == 3 && it.ts == 960 && it.flags == MmLink.AF_MON && MmWire.bytesToPcm(it.data).contentEquals(pcm0) })
+    fun run(srvPlain: Boolean, cliPlain: Boolean, tcpOnly: Boolean): Triple<Boolean, Int, Int> {
+        MmSession.testTunnel = "测试隧道"
+        val code = "135790"; var node: MmSession? = null
+        val got = java.util.concurrent.atomic.AtomicInteger(); val mon = java.util.concurrent.atomic.AtomicInteger()
+        val srv = MmLinkServer(0, MmLinkConfig(MmCrypto.random(16), "收", "android", MmLink.CAP_RECV, MmLink.CODEC_OPUS, plainInTunnel = srvPlain, extraCaps = MmLink.CAP_MON),
+            { code }, { object : MmSessionListener { override fun onPcm(s: MmSession, pcm: ShortArray) { got.incrementAndGet(); s.sendMonitor(pcm, s.rxPos - MmLink.FRAME) } } }, { node = it }, {})
+        srv.start()
+        val cli = MmLinkClient.connect("127.0.0.1", srv.boundPort, MmLinkConfig(MmCrypto.random(16), "发", "android", MmLink.CAP_SEND or MmLink.CAP_MON_REQ, MmLink.CODEC_OPUS, plainInTunnel = cliPlain), code, tcpOnly,
+            object : MmSessionListener { override fun onMonitor(s: MmSession, pcm: ShortArray, originTs: Int) { mon.incrementAndGet() } })
+        waitUntil(2000) { cli.peerCaps != null && node?.peerCaps != null }
+        if (!tcpOnly) waitUntil(3000) { cli.udpTx }
+        repeat(40) { cli.sendPcm(tone(480, 6000, it * 480)); Thread.sleep(10) }
+        waitUntil(2000) { mon.get() >= 36 }
+        val r = Triple(cli.plain && node!!.plain, got.get(), mon.get())
+        val lat = cli.monLatencyMs
+        cli.close(); srv.stop(); MmSession.testTunnel = null
+        println("  不加密=${srvPlain}/${cliPlain} tcpOnly=$tcpOnly → 明文=${r.first} 收 ${r.second} 监听回 ${r.third} 往返 ${lat}ms")
+        return r
+    }
+    val a = run(true, true, false)
+    check("不加密：双方都允许 → 明文（UDP），音频与监听流照常", a.first && a.second >= 36 && a.third >= 36, "$a")
+    val b = run(true, false, false)
+    check("不加密：一方不允许 → 仍加密，音频照常", !b.first && b.second >= 36 && b.third >= 36, "$b")
+    val c = run(true, true, true)
+    check("不加密：纯 TCP 明文帧可收", c.first && c.second >= 36 && c.third >= 36, "$c")
+}
+
 fun main() {
     testSpake2Vector(); testSpake2WrongCode(); testHkdf(); testGcmAndWire(); testOpus(); testReorder()
     testLoopback(MmLink.CODEC_PCM16); testLoopback(MmLink.CODEC_OPUS); testTcpOnly()
     testNetHelpers(); testConnectFailures(); testUdpFallback()
-    testCodecFollow(); testBidirectionalSingleSession(); testPairUri(); testHeartbeatAndTarget(); testDriftCtl(); testPlayoutDrift(); testMusicDrift(); testMusicDriftPush(); testDeskDriftCase(); testVcNode()
+    testCodecFollow(); testBidirectionalSingleSession(); testPairUri(); testHeartbeatAndTarget(); testDriftCtl(); testPlayoutDrift(); testMusicDrift(); testMusicDriftPush(); testDeskDriftCase(); testVcNode(); testVcTiming(); testPlainAndMonitor()
     println("\n通过 $passes，失败 $fails")
     if (fails > 0) kotlin.system.exitProcess(1)
 }

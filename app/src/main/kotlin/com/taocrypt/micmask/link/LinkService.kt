@@ -45,10 +45,14 @@ class LinkService : Service() {
         val stop = PendingIntent.getService(this, 21, Intent(this, LinkService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
         val st = LinkHub.state.value
         val what = listOfNotNull(if (st.txOn) tr("发送中") else null, if (st.rxOn) tr("接收中") else null).joinToString(" · ").ifEmpty { tr("传音") }
+        // 第 6 轮：作为推理节点时通知写明「正在为 X 变声」（类型仍是 mediaPlayback：节点把变声结果作为音频流实时回传）
+        val node = st.vcServing.isNotEmpty() && st.vcNode
+        val crypto = listOf(st.txCrypto, st.rxCrypto).firstOrNull { it.isNotEmpty() }
         val n: Notification = Notification.Builder(this, CH)
             .setSmallIcon(R.drawable.ic_notify)
-            .setContentTitle(tr("传音 {0}", what))
-            .setContentText(if (LinkHub.proto == LinkHub.PROTO_MM) tr("MicMask 自有协议，已加密") else tr("局域网明文传输，请只在可信网络使用"))
+            .setContentTitle(if (node) tr("正在为「{0}」变声", st.vcServing) else tr("传音 {0}", what))
+            .setContentText(if (LinkHub.proto != LinkHub.PROTO_MM) tr("局域网明文传输，请只在可信网络使用")
+                else if (crypto != null && crypto != tr("已加密")) tr("MicMask 自有协议，音频{0}", crypto) else tr("MicMask 自有协议，已加密"))
             .setContentIntent(open).setOngoing(true)
             .addAction(Notification.Action.Builder(null, tr("停止"), stop).build())
             .build()

@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">MicMask</string>
     <string name="share_label">MicMask 变声 / 导入</string>
+    <string name="share_sfx_label">导入到 MicMask 音效包</string>
     <string name="qq_watch_desc">在 QQ 里按住「说话」时，自动把变声器合成好的语音外放出去，
         让 QQ 的麦克风录到并发送。仅在检测到 QQ 录音界面时触发，不读取聊天内容。</string>
 </resources>

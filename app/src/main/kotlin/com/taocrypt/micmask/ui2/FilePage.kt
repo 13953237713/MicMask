@@ -166,7 +166,12 @@ internal fun FilePage(vm: MainViewModel, st: UiState) {
         // ---- 参数 ----
         SmallTitle(tr("参数"))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
-            LabeledSlider(tr("变调"), tr("%+d 半音").format(st.pitchShift), tr("男声转女声一般 +8 ~ +12"), st.pitchShift.toFloat(), -24f..24f, 47) { vm.setPitch(it.roundToInt()) }
+            // 第 6 轮：±24 半音、精度 0.1；点数值可直接输入
+            var pitchInput by remember { mutableStateOf(false) }
+            LabeledSlider(tr("变调"), tr("{0} 半音", fmtSigned(st.pitchShift)), tr("男声转女声一般 +8 ~ +12"), st.pitchShift, -24f..24f, onValueClick = { pitchInput = true }) { vm.setPitch(snapTo(it, 0.1f)) }
+            if (pitchInput) NumberInputDialog(tr("变调"), tr("半音"), st.pitchShift, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setPitch(it) }
+            if (kotlin.math.abs(st.pitchShift) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp))
             SwitchPreference(checked = st.useIndex, onCheckedChange = { vm.setUseIndex(it) }, title = tr("音色检索"),
                 summary = tr("更像目标音色，慢一点；需要检索文件"))
             if (st.useIndex) LabeledSlider(tr("检索混合比例"), "%.2f".format(st.indexRate), null, st.indexRate, 0f..1f) { vm.setIndexRate(it) }

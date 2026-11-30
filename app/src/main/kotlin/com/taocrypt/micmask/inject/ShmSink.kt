@@ -57,16 +57,16 @@ object ShmSink {
     /** 一个读取端（目标应用进程）的状态 */
     class Consumer(val pkg: String, val pid: Int, val uid: Int, val hookMask: Int, val stage: Int, val error: Int,
                    val lastReadAgoMs: Long, val reads: Long, val underrunMs: Long, val skippedMs: Long, val passthru: Long,
-                   val rate: Int, val channels: Int, val alive: Boolean) {
+                   val rate: Int, val channels: Int, val alive: Boolean, val smoothed: Long = 0) {
         fun hooks(): String = buildList {
             if (hookMask and 2 != 0) add("AudioRecord")
             if (hookMask and 4 != 0) add("AAudio.read")
             if (hookMask and 8 != 0) add("AAudio.cb")
             if (hookMask and 16 != 0) add("OpenSL")
-        }.joinToString("+").ifEmpty { "无" }
+        }.joinToString("+").ifEmpty { "无" } + (if (hookMask and 64 != 0) "（AAudio 独占已降级为共享）" else if (hookMask and 32 != 0) "（应用请求过 AAudio 独占/低延迟）" else "")
         fun stageText(): String = when (stage) { 1 -> "已映射"; 2 -> "安装中"; 3 -> "已挂钩"; 4 -> "失败"; else -> "未开始" }
         fun line(): String = "$pkg(pid $pid) ${stageText()} hook=${hooks()}" + (if (error != 0) " err=$error" else "") +
-            " 最近读取=${if (lastReadAgoMs < 0) "无" else "${lastReadAgoMs}ms前"} 替换=$reads 次 欠载=${underrunMs}ms 前跳=${skippedMs}ms 放行=$passthru" +
+            " 最近读取=${if (lastReadAgoMs < 0) "无" else "${lastReadAgoMs}ms前"} 替换=$reads 次 欠载=${underrunMs}ms 前跳=${skippedMs}ms 放行=$passthru 平滑拼接=$smoothed 次" +
             (if (rate > 0) " ${rate}Hz/${channels}ch" else "") + (if (!alive) " 已退出" else "")
     }
 
@@ -77,7 +77,7 @@ object ShmSink {
             val a = l.split('|'); if (a.size < 14) return@mapNotNull null
             runCatching {
                 Consumer(a[0], a[1].toInt(), a[2].toLong().toInt(), a[3].toLong().toInt(), a[4].toInt(), a[5].toLong().toInt(),
-                    a[6].toLong(), a[7].toLong(), a[8].toLong(), a[9].toLong(), a[10].toLong(), a[11].toInt(), a[12].toInt(), a[13] == "1")
+                    a[6].toLong(), a[7].toLong(), a[8].toLong(), a[9].toLong(), a[10].toLong(), a[11].toInt(), a[12].toInt(), a[13] == "1", a.getOrNull(14)?.toLongOrNull() ?: 0L)
             }.getOrNull()
         }.toList()
     }

@@ -217,7 +217,8 @@ fun V2App(vm: MainViewModel) {
         LaunchedEffect(shared) {
             if (shared.isEmpty()) return@LaunchedEffect
             val list = shared; com.taocrypt.micmask.SharedIn.uris.value = emptyList()
-            vm.handleShared(list)?.let { sub = it }
+            val toSfx = com.taocrypt.micmask.SharedIn.toSfx; com.taocrypt.micmask.SharedIn.toSfx = false
+            vm.handleShared(list, toSfx)?.let { if (it == "@sfx") { sub = null; PageJump.go(2) } else sub = it }
         }
         // 主页当前 tab 提到外层：进二级页再返回时 MainTabs 会重建，靠它回到原来的 tab
         var mainPage by rememberSaveable { mutableStateOf(0) }
@@ -297,13 +298,21 @@ private data class Tab(val title: String, val icon: ImageVector)
 private val Tabs get() = listOf(Tab(tr("变声"), MiuixIcons.Mic), Tab(tr("传音"), MiuixIcons.Link), Tab(tr("语音"), MiuixIcons.Music), Tab(tr("设置"), MiuixIcons.Settings))
 private val TabTitles get() = listOf(tr("变声"), tr("传音"), tr("语音"), tr("设置"))
 
+/** 请求主页切到某一页（[page]：0 变声 1 传音 2 语音（音效包）3 设置），请求号递增 */
+internal object PageJump {
+    val req = androidx.compose.runtime.mutableIntStateOf(0)
+    @Volatile var page = 0
+    var done = 0
+    fun go(p: Int) { page = p; req.intValue++ }
+}
+
 @Composable
 private fun MainTabs(vm: MainViewModel, st: UiState, ui: UiPrefs, page0: Int, onPage: (Int) -> Unit, open: (String) -> Unit) {
     val pager = rememberPagerState(initialPage = page0.coerceIn(0, Tabs.size - 1)) { Tabs.size }
     LaunchedEffect(pager) { snapshotFlow { pager.currentPage }.collect { onPage(it) } }
-    // 设置 › 远程连接 → 切到传音页（展开与滚动在传音页自己做）
-    val tsJump = LinkJump.tsReq.intValue
-    LaunchedEffect(tsJump) { if (tsJump > LinkJump.pagerDone) { LinkJump.pagerDone = tsJump; pager.animateScrollToPage(1, animationSpec = tabSpring) } }
+    // 外部请求切页（第 6 轮：分享音频导入音效包后跳到音效包页）
+    val jump = PageJump.req.intValue
+    LaunchedEffect(jump) { if (jump > PageJump.done) { PageJump.done = jump; pager.animateScrollToPage(PageJump.page.coerceIn(0, Tabs.size - 1), animationSpec = tabSpring) } }
     val scope = rememberCoroutineScope()
     val floating = Build.VERSION.SDK_INT >= 33
     val surface = MiuixTheme.colorScheme.surface
@@ -331,7 +340,6 @@ private fun MainTabs(vm: MainViewModel, st: UiState, ui: UiPrefs, page0: Int, on
                     contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0)) { pad ->
                     val bottom = if (floating) 100.dp else 16.dp
                     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-                    if (page == 1) LaunchedEffect(tsJump) { if (tsJump > LinkJump.scrollDone) { LinkJump.scrollDone = tsJump; kotlinx.coroutines.delay(400); listState.animateScrollToItem(LinkJump.LINK_TS_INDEX) } }
                     LazyColumn(
                         Modifier.fillMaxSize().overScrollVertical().nestedScroll(sb.nestedScrollConnection),
                         state = listState,
@@ -678,15 +686,18 @@ private fun ModeSwitch(vm: MainViewModel, st: UiState) {
 
 @Composable
 private fun GainBody(vm: MainViewModel, mode: Int, db: Float) {
+            var input by remember { mutableStateOf(false) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("音量增益"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                Text("${if (db > 0) "+" else ""}${db.roundToInt()} dB", color = Summary)
-                if (db.roundToInt() != 0) Text(tr("  重置"), fontSize = 13.sp, color = MiuixTheme.colorScheme.primary,
+                // 第 6 轮：−24 ~ +24 dB、0.5 dB；点数值可直接输入
+                Text("${fmtSigned(db)} dB", color = Summary, modifier = Modifier.clickable { input = true })
+                if (db != 0f) Text(tr("  重置"), fontSize = 13.sp, color = MiuixTheme.colorScheme.primary,
                     modifier = Modifier.clickable { vm.setGain(mode, 0f) })
             }
-            Slider(value = db, onValueChange = { vm.setGain(mode, it.roundToInt().toFloat()) },
-                valueRange = com.taocrypt.micmask.GAIN_MIN..com.taocrypt.micmask.GAIN_MAX, steps = 29)
-            Text(tr("对方听着太小声就调高；声音发炸、破音就调低。开着变声也能实时调。"), fontSize = 12.sp, color = Summary)
+            Slider(value = db, onValueChange = { vm.setGain(mode, snapTo(it, 0.5f)) },
+                valueRange = com.taocrypt.micmask.GAIN_MIN..com.taocrypt.micmask.GAIN_MAX)
+            Text(tr("对方听着太小声就调高；声音发炸、破音就调低。开着变声也能实时调。高增益时输出由限幅器压住峰值，不会硬削波。点数值可直接输入。"), fontSize = 12.sp, color = Summary)
+            if (input) NumberInputDialog(tr("音量增益"), "dB", db, com.taocrypt.micmask.GAIN_MIN, com.taocrypt.micmask.GAIN_MAX, 0.5f, { input = false }) { vm.setGain(mode, it) }
 }
 
 /** AI 实时变声「高级」：默认折叠 */
@@ -852,13 +863,17 @@ private fun LazyListScope.aiPage(vm: MainViewModel, st: UiState, open: (String) 
     item {
         Card(Modifier.fillMaxWidth().padding(PagePad).padding(bottom = 6.dp)) {
             Column(Modifier.padding(16.dp)) {
+                var semisInput by remember { mutableStateOf(false) }
                 Row { Text(tr("音高偏移"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                    Text(tr("{0}{1} 半音", if (st.aiSemis > 0) "+" else "", st.aiSemis.roundToInt()), color = Summary) }
-                Slider(value = st.aiSemis, onValueChange = { vm.setAiSemis(it.roundToInt().toFloat()) }, valueRange = -12f..12f, steps = 23)
+                    Text(tr("{0} 半音", fmtSigned(st.aiSemis)), color = Summary, modifier = Modifier.clickable { semisInput = true }) }
+                // 第 6 轮：±24 半音、精度 0.1；点数值可直接输入
+                Slider(value = st.aiSemis.coerceIn(-24f, 24f), onValueChange = { vm.setAiSemis(snapTo(it, 0.1f)) }, valueRange = -24f..24f)
+                if (kotlin.math.abs(st.aiSemis) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error)
+                if (semisInput) NumberInputDialog(tr("音高偏移"), tr("半音"), st.aiSemis, -24f, 24f, 0.1f, { semisInput = false }) { vm.setAiSemis(it) }
                 // 一键预设：按「你的声音 → 音色」选，再用滑杆微调
                 Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(tr("男声→女声") to 12f, tr("同性别") to 0f, tr("女声→男声") to -12f).forEach { (t, v) ->
-                        val on = st.aiSemis.roundToInt() == v.roundToInt()
+                        val on = st.aiSemis == v
                         Box(Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(10.dp))
                             .background(if (on) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.secondaryContainer)
                             .clickable { vm.setAiSemis(v) }, contentAlignment = Alignment.Center) {
@@ -868,7 +883,7 @@ private fun LazyListScope.aiPage(vm: MainViewModel, st: UiState, open: (String) 
                     }
                 }
                 val n = st.aiSemis.roundToInt()
-                Text(when {
+                if (kotlin.math.abs(st.aiSemis) <= 12f) Text(when {
                     n >= 10 -> tr("适合男声用女声音色。声音偏低沉可 +12，偏尖可回到 +10")
                     n >= 4 -> tr("介于两者之间，适合声线偏中性或想要少年/低沉女声的效果")
                     n > -4 -> tr("音高基本不变，适合与音色同性别。听起来偏闷或偏尖时 ±1~3 微调")
@@ -1204,16 +1219,20 @@ private fun LazyListScope.pitchPage(vm: MainViewModel, st: UiState) {
     item {
         Card(Modifier.fillMaxWidth().padding(PagePad).animateContentSize()) {
             Column(Modifier.padding(16.dp)) {
+                var pitchInput by remember { mutableStateOf(false) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(tr("音调"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                    Text(tr("{0}{1} 半音", if (st.pitchSemis > 0) "+" else "", st.pitchSemis.roundToInt()), color = Summary)
+                    Text(tr("{0} 半音", fmtSigned(st.pitchSemis)), color = Summary, modifier = Modifier.clickable { pitchInput = true })
                     // 重置回当前预设的音调（内置或自建预设），没有对应预设时回 0
                     val baseSemis = pitchPresets.firstOrNull { it.name == st.fxPreset }?.semis
                         ?: st.userPresets[1].orEmpty().firstOrNull { it.name == st.fxPreset }?.semis ?: 0f
-                    if (st.pitchSemis.roundToInt() != baseSemis.roundToInt()) Text(tr("  重置"), fontSize = 13.sp, color = MiuixTheme.colorScheme.primary,
+                    if (st.pitchSemis != baseSemis) Text(tr("  重置"), fontSize = 13.sp, color = MiuixTheme.colorScheme.primary,
                         modifier = Modifier.clickable { vm.setPitchSemis(baseSemis) })
                 }
-                Slider(value = st.pitchSemis, onValueChange = { vm.setPitchSemis(it.roundToInt().toFloat()) }, valueRange = -12f..12f, steps = 23)
+                // 第 6 轮：±24 半音、精度 0.1；超过 ±12 当怪声特效（升调时加抗混叠低通）
+                Slider(value = st.pitchSemis.coerceIn(-24f, 24f), onValueChange = { vm.setPitchSemis(snapTo(it, 0.1f)) }, valueRange = -24f..24f)
+                if (kotlin.math.abs(st.pitchSemis) > 12f) Text(tr("怪声特效：超过 ±12 半音，声音会明显失真（升调时自动加抗混叠）"), fontSize = 12.sp, color = MiuixTheme.colorScheme.primary)
+                if (pitchInput) NumberInputDialog(tr("音调"), tr("半音"), st.pitchSemis, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setPitchSemis(it) }
                 Spacer(Modifier.height(14.dp))
                 GainBody(vm, 1, st.pitchGain)
             }
@@ -1437,7 +1456,7 @@ private fun SfxHeader(vm: MainViewModel, st: UiState, open: (String) -> Unit) {
             }
             // 送音时同时外放（音效包、本地音频各自一个开关）
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(tr("送音时同时外放"), Modifier.weight(1f), fontSize = 14.sp)
+                Text(tr("送麦时外放"), Modifier.weight(1f), fontSize = 14.sp)
                 top.yukonga.miuix.kmp.basic.Switch(checked = if (fx) st.sfxMonFx else st.sfxMonLocal, onCheckedChange = { vm.setSfxMonitor(fx, it) })
             }
             Text(tr("送给对方的同时在本机播放（扬声器或当前耳机），音量跟随媒体音量。外放可能被麦克风收进去，建议戴耳机。"), fontSize = 12.sp, color = Summary)
@@ -1732,15 +1751,6 @@ private fun LazyListScope.settingsPage(vm: MainViewModel, st: UiState, open: (St
         Column {
             FoldTitle("repo", tr("模型仓库"), tr("{0}/{1} 个启用", st.repos.count { it.on }, st.repos.size), f) { f = it }
             if (!f) RepoSetting(vm, st)
-        }
-    }
-    item {
-        // 远程连接（Tailscale，实验）：2.1.1-alpha.17 起挪到传音页，这里只留跳转
-        val tsu by com.taocrypt.micmask.link.LinkTailscale.state.collectAsStateWithLifecycle()
-        Card(Modifier.fillMaxWidth().padding(PagePad).padding(top = 8.dp)) {
-            ArrowPreference(title = tr("远程连接（Tailscale，实验）"),
-                summary = tr("已移到「传音」页底部") + " · " + (if (!tsu.enabled) tr("已关") else if (tsu.phase == com.taocrypt.micmask.link.LinkTailscale.RUNNING) tr("在线") else tr("已开")),
-                onClick = { LinkJump.tsReq.intValue++ })
         }
     }
     item { SmallTitle(tr("其他")) }

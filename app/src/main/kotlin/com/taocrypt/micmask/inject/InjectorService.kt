@@ -487,7 +487,7 @@ class InjectorService : Binder {
                 }
                 TX_LIVE_SET -> {
                     liveSemis = data.readFloat()
-                    engine?.semis = liveSemis.toInt()
+                    engine?.semis = liveSemis
                     reply?.writeNoException()
                     return true
                 }
@@ -792,7 +792,62 @@ class InjectorService : Binder {
     private var a11yChkSec = -1
     private var tgtSilSec = 0
     private var a11yIdle = 0
+    /** 近 3 s 每秒的原始麦克风电平峰值（alpha.18 起：每秒最大值，以前是每秒 1 帧 10 ms 的快照，源 7 降噪在字间输出全 0，快照常是 -120 dB） */
     private val lvlHist = ArrayDeque<Float>()
+
+    // ---- alpha.18（recsilent）：本机录音串进注入通道 / 目标被系统静音时换源
+    /** 看门狗 → 主循环：本机录音被路由进注入通道（REMOTE_SUBMIX），请主循环只重建本机录音换源（非 0 = 请求时刻，值为原因编号 1=实测串道 2=预防） */
+    @Volatile private var ownLoopReq = 0
+    @Volatile private var ownLoopTries = 0
+    @Volatile private var ownLoopLastNs = 0L
+    /** 本次变声已确认：本机用源 7 时会和目标的源 7 共用一路通话输入、被一起路由进注入通道 → 本机不再用源 7 */
+    @Volatile private var avoidVoip = false
+    /** 曾在本机实测到上面的串道（落盘 voip_share.txt）：目标以源 7 开麦时提前把本机换掉源 7 */
+    @Volatile private var voipShareLearned: Boolean? = null
+    private fun voipShareKnown(): Boolean = voipShareLearned ?: runCatching { java.io.File(MODEL_DIR, "voip_share.txt").exists() }.getOrDefault(false).also { voipShareLearned = it }
+    private fun learnVoipShare(why: String) {
+        if (voipShareKnown()) return
+        voipShareLearned = true
+        runCatching { java.io.File(MODEL_DIR, "voip_share.txt").writeText("${Build.MANUFACTURER}/${Build.MODEL} sdk=${Build.VERSION.SDK_INT} $why\n") }
+        slog('I', "换源：记住本机「两路通话录音（源 7）共用输入、会一起被路由进注入通道」（$why），以后目标用源 7 开麦时本机提前改用原始麦克风")
+    }
+    /** 软件自动增益（换到低增益录音源时用） */
+    private val agc = SoftAgc()
+    /** 音频模式名（日志用） */
+    private fun modeName(m: Int): String = when (m) { 0 -> "0 普通"; 1 -> "1 响铃"; 2 -> "2 电话"; 3 -> "3 网络通话"; 4 -> "4 通话录音"; 5 -> "5 通话转录"; -9 -> "?"; else -> "$m" }
+    /** 本机这路录音现在是否被系统静音 */
+    private fun ownSilenced(r: android.media.AudioRecord?): Boolean? = if (r == null || Build.VERSION.SDK_INT < 29) null else runCatching {
+        val sid = r.audioSessionId
+        am?.activeRecordingConfigurations?.firstOrNull { it.clientAudioSessionId == sid }?.isClientSilenced
+    }.getOrNull()
+    /** 换源日志的现场：本机/目标静音、音频模式、全部录音会话 */
+    private fun swCtx(r: android.media.AudioRecord?): String =
+        "本机静音=${ownSilenced(r)} 目标静音=${targetSilenced()} 音频模式=${modeName(runCatching { am?.mode ?: -9 }.getOrDefault(-9))} 本机设备=${runCatching { r?.routedDevice?.type }.getOrNull()} ${recDetail()}"
+    /** 目标应用的录音源（去重）；看不到时空 */
+    private fun targetSources(): Set<Int> = runCatching {
+        val list = am?.activeRecordingConfigurations ?: return emptySet()
+        val gu = android.media.AudioRecordingConfiguration::class.java.getMethod("getClientUid")
+        list.filter { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && (scopeAll || u in targetUids) }
+            .map { it.clientAudioSource }.toSet()
+    }.getOrDefault(emptySet())
+    @Volatile private var a11yKickLastNs = 0L
+    @Volatile private var a11yKicks = 0
+    /**
+     * 登记无障碍 uid 后补一次「并发录音仲裁重算」：AOSP 14 的 setA11yServicesUids 只改列表、不触发 updateUidStates_l，
+     * 系统（AccessibilityManagerService）改无障碍状态时又会用自己的列表覆盖。重算只在录音开始/停止、uid 状态、通话模式变化时发生，
+     * 所以重登后开一路极短的录音再停掉，让系统按新列表重算一次（推断，未在 vivo 上验证）。每 2 s 最多一次。
+     */
+    private fun a11yKick(src: Int) {
+        val now = System.nanoTime()
+        if (now - a11yKickLastNs < 2_000_000_000L) return
+        a11yKickLastNs = now; a11yKicks++
+        runCatching {
+            val res = ShellAudioRecord.create(src, SR, SR / 50 * 2 * 2, shellCtx, false) { _, _ -> }
+            val r = res.rec ?: return
+            try { r.startRecording(); Thread.sleep(40); r.stop() } finally { r.release() }
+        }.onFailure { if (a11yKicks <= 1) slog('W', "换源：补一次仲裁重算失败：${describe(it)}") }
+        if (a11yKicks <= 3) slog('I', "换源：重登无障碍 uid 后补一次仲裁重算（极短录音开关，第 $a11yKicks 次）${recDetail()}")
+    }
 
     /** 别的应用（非我们自己）有录音被系统静音 */
     private fun targetSilenced(): Boolean = if (shmActive) false else runCatching {
@@ -1242,7 +1297,7 @@ class InjectorService : Binder {
             runCatching { android.os.Process.setThreadPriority(-16) }
             val e = ensureEngine().also { engine = it }
             if (synthDirty) { synthDirty = false; e.dropSynth() }
-            e.semis = liveSemis.toInt()
+            e.semis = liveSemis
             e.io = object : com.taocrypt.micmask.LiveRvc.Io {
                 override fun pull(max: Int): ShortArray {
                     val tmp = ShortArray(minOf(max, micRing.size()))
@@ -1614,6 +1669,7 @@ class InjectorService : Binder {
         var watchdog: Thread? = null
         try {
             resetLiveWrite()
+            avoidVoip = false; ownLoopReq = 0; ownLoopTries = 0; ownLoopLastNs = 0L
             val minBuf = android.media.AudioRecord.getMinBufferSize(SR,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val bufBytes = maxOf(minBuf, SR / 50 * 2 * 2)
@@ -1623,6 +1679,11 @@ class InjectorService : Binder {
                 // 常规 Builder → 失败则 native_setup 兜底（vivo 等 ROM 改了构造）；recCompat=强制兜底，用于测试
                 // 自动范围且无法排除自己：shell 用不在接管列表里的 VOICE_PERFORMANCE 录真麦
                 if (scopeAll && autoNoExclude && Build.VERSION.SDK_INT >= 29 && liveSource != 10) { slog('I', "录音源改为 VOICE_PERFORMANCE（避免录到注入声）"); liveSource = 10 }
+                // alpha.18：本次已确认源 7 会和目标共用输入、串进注入通道 → 任何退回 / 还原都不再回到源 7
+                if (avoidVoip && liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+                    slog('I', "换源[避开通话源]：本次本机源 7 会串进注入通道，改用录音源 1（原始麦克风，指定机身麦）")
+                    liveSource = android.media.MediaRecorder.AudioSource.MIC
+                }
                 var res = ShellAudioRecord.create(liveSource, SR, bufBytes, c, recCompat, log)
                 if (res.rec == null && !(scopeAll && autoNoExclude) && liveSource != android.media.MediaRecorder.AudioSource.MIC) {
                     slog('W', "录音源 $liveSource 初始化失败，退回 MIC")
@@ -1711,7 +1772,7 @@ class InjectorService : Binder {
                 preOn = false; preRevoked = false; riskSec = 0; safeSec = 0
                 runCatching { rec?.stop() }; runCatching { rec?.release() }; rec = null
                 runCatching { aec?.release() }; runCatching { ns?.release() }; aec = null; ns = null
-                micHint = ""
+                micHint = ""; agc.stop()
                 slog('I', "传音：$why，关闭本机麦（避免系统静音目标应用）")
             }
             micHint = ""; recRebuilds = 0
@@ -1739,7 +1800,7 @@ class InjectorService : Binder {
                     }
                     // phone15：目标开麦（0 → ≥1）→ 重置快速重新接管的次数；通话模式下自己开的麦 → 学习「会自己开麦」
                     if (tgtPrev == 0 && rc > 0) {
-                        retakeCount = 0
+                        retakeCount = 0; ownLoopTries = 0
                         val m0 = runCatching { am?.mode ?: -9 }.getOrDefault(-9)
                         if ((m0 == AudioManager.MODE_IN_COMMUNICATION || m0 == AudioManager.MODE_IN_CALL) && policy != null && !cycling) noteSelfOpen("通话中未撤注入时开麦", learn = true)
                     }
@@ -1800,13 +1861,44 @@ class InjectorService : Binder {
                 if (now - rebuildWindow > 60_000L) { rebuildWindow = now; recRebuilds = 0 }
                 if (++recRebuilds > 9) { lastError = "麦克风反复失效（$why），已停止"; return false }
                 slog('W', "重建录音（$why）第 $recRebuilds 次")
-                curRec = null
-                runCatching { rec?.stop() }; runCatching { rec?.release() }
-                rec = null
-                runCatching { Thread.sleep(150) }
-                if (!running) return false
-                rec = openRec() ?: return false
-                curRec = rec
+                // alpha.18：重建期间（停旧录音 + 150 ms + 开新录音，约 200–400 ms）主循环不写注入轨道，目标那边会断流 / 时间戳跳。
+                // 起一个桥接线程按 10 ms 节拍继续写：AI 外部模式先取输出缓冲里已变好的声音，取不到补 ±2 LSB 抖动（不写纯 0，微信会判录音异常）
+                val bridgeStop = java.util.concurrent.atomic.AtomicBoolean(false)
+                val bridgeN = java.util.concurrent.atomic.AtomicInteger(0); val bridgeVoiced = java.util.concurrent.atomic.AtomicInteger(0)
+                val bridge = if (rec == null || !running) null else Thread({
+                    val n = SR / 100
+                    val mono = ShortArray(n); val bytes = ByteArray(n * FRAME_BYTES); val rr = java.util.Random()
+                    var next = System.nanoTime()
+                    while (!bridgeStop.get() && running) {
+                        val k = if (liveExternal) outRing.read(mono, 0, n) else 0
+                        if (k > 0) bridgeVoiced.addAndGet(k)
+                        for (i in k until n) mono[i] = (rr.nextInt(5) - 2).toShort()
+                        for (i in 0 until n) {
+                            val v = mono[i].toInt(); val o = i * FRAME_BYTES
+                            val lo = (v and 0xff).toByte(); val hi = ((v shr 8) and 0xff).toByte()
+                            bytes[o] = lo; bytes[o + 1] = hi; bytes[o + 2] = lo; bytes[o + 3] = hi
+                        }
+                        if (!writeOutLive(bytes, mono)) break
+                        bridgeN.incrementAndGet()
+                        next += 10_000_000L
+                        val d = next - System.nanoTime()
+                        if (d > 0) java.util.concurrent.locks.LockSupport.parkNanos(d) else if (d < -100_000_000L) next = System.nanoTime()
+                    }
+                }, "micmask-rec-bridge").apply { isDaemon = true; start() }
+                val tb0 = System.nanoTime()
+                try {
+                    curRec = null
+                    runCatching { rec?.stop() }; runCatching { rec?.release() }
+                    rec = null
+                    runCatching { Thread.sleep(150) }
+                    if (!running) return false
+                    rec = openRec() ?: return false
+                    curRec = rec
+                } finally {
+                    bridgeStop.set(true); runCatching { bridge?.join(1000) }; if (bridge?.isAlive == true) slog('W', "重建录音：桥接写出 1 s 没退出（注入写出卡住？）")
+                    if (bridge != null) slog('I', "重建录音期间桥接写出 ${bridgeN.get() * 10}ms（其中变声 ${bridgeVoiced.get() * 1000 / SR}ms，其余补抖动），重建用时 ${(System.nanoTime() - tb0) / 1_000_000}ms")
+                }
+                lastReadNs = System.nanoTime()
                 return true
             }
             var zeroFrames = 0
@@ -1822,6 +1914,66 @@ class InjectorService : Binder {
             var callSec = 0; var callCycled = false; var callOffSec = 0; var lastMode = -99
             // 0 DEFAULT、1 MIC、5 CAMCORDER、6 VOICE_RECOGNITION、9 UNPROCESSED、10 VOICE_PERFORMANCE
             val silOrder = intArrayOf(1, 6, 5, 9, 10, 0); var silTry = 0; val silTried = LinkedHashSet<Int>(); var silGood = true
+            // ---- alpha.18：目标被系统静音时按方案换源（取代「改无障碍源 6、电平低就退回源 7」）
+            // vivo V2329A 实测（rec-silent2 / douyin-silent）：本机源 7 时系统录音机（src 1）一开录就被静音；改源 6 + 无障碍后 4 s 内目标仍被静音，
+            // 且源 6 块电平只有 -59~-64 dB（源 7 为 -34~-37 dB），被 AI 静音门限（-60 dB）整块跳过；旧逻辑据此「退回源 7」，目标继续被静音。
+            // 现在：按方案表逐个试，每个方案看 3 s「目标是否解除静音」，电平低用自动增益补，不再因电平低退回；本机录到纯静音 / 被静音立即换下一个；
+            // 全部无效才退回原录音源并提示。成功的方案落盘，下次目标以非通话源开麦时直接用（预防，省掉 2 s 静音）
+            val tsPlans = arrayOf(intArrayOf(1, 1), intArrayOf(6, 1), intArrayOf(9, 1), intArrayOf(1, 0))
+            val tsNames = arrayOf("原始麦克风 + 无障碍登记", "无障碍录音（语音识别源）", "未处理录音 + 无障碍登记", "原始麦克风")
+            // 界面提示原文（供 i18n_check，见 MicInjector 状态行）
+            val tsHints = arrayOf("目标被系统静音，已切换方案：原始麦克风 + 无障碍登记", "目标被系统静音，已切换方案：无障碍录音",
+                "目标被系统静音，已切换方案：未处理录音 + 无障碍登记", "目标被系统静音，已切换方案：原始麦克风")
+            var tsPlan = -1; var tsChk = -1; val tsTried = LinkedHashSet<Int>(); var tsGaveUp = false
+            var tsRef = -32f; var tsOrig = -1; var tsOwnPk = -200f; var tsZero = 0; var tsIdle = 0
+            var ownDeadSec = 0; var ownDeadSwitches = 0; var tsAppRec = false
+            val tsLearnFile = java.io.File(MODEL_DIR, "tgt_silence_plan.txt")
+            var tsLearned = runCatching { tsLearnFile.readText().trim().substringBefore(' ').toInt() }.getOrDefault(-1).takeIf { it in tsPlans.indices } ?: -1
+            agc.stop()
+            fun tsKeep(on: Boolean) {
+                a11yThread?.interrupt(); a11yThread = null
+                if (!on) return
+                // 无障碍列表会被系统覆盖：每 1 s 重登；目标仍被静音时补一次仲裁重算（≤ 每 2 s 一次）
+                a11yThread = Thread({ try { while (true) { Thread.sleep(1000); a11yBoost(true, quiet = true); if (targetSilenced()) a11yKick(liveSource) } } catch (_: InterruptedException) {} }, "a11y-keep").apply { isDaemon = true; start() }
+            }
+            /** 换到方案 idx：1 = 已重建，0 = 方案不可用（没换），-1 = 重建失败（结束变声） */
+            fun tsSwitch(idx: Int, why: String): Int {
+                val pl = tsPlans[idx]; val old = liveSource
+                tsTried += idx
+                if (pl[1] == 1) { if (!a11yBoost(true)) { slog('W', "换源[$why]：方案「${tsNames[idx]}」登记无障碍 uid 失败，跳过"); return 0 } }
+                else if (a11yOn) a11yBoost(false)
+                tsKeep(pl[1] == 1)
+                if (tsOrig < 0) { tsOrig = old; a11yPrevSrc = old; tsRef = lvlHist.maxOrNull()?.takeIf { it > -60f } ?: -32f }
+                slog('W', "换源[$why]：方案「${tsNames[idx]}」录音源 $old → ${pl[0]}，无障碍=${pl[1] == 1}，改前语音峰值 ${"%.0f".format(tsRef)}dB；${swCtx(rec)}")
+                liveSource = pl[0]; tsPlan = idx; tsChk = 0; tsOwnPk = -200f; tsZero = 0; tsIdle = 0
+                a11yKicks = 0; a11yKickLastNs = System.nanoTime() - 1_000_000_000L
+                val g0 = if (pl[0] == android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION) 20f else 6f
+                agc.start(tsRef, g0)
+                slog('I', "自动增益：开，目标语音峰值 ${"%.0f".format(agc.targetDb)}dB，初始 +${"%.0f".format(g0)}dB（上限 +30 dB，噪声门 = 底噪 + 10 dB 且 > -80 dB，门外最多 +6 dB）")
+                micHint = tsHints[idx]
+                return if (rebuildRec("目标被静音换方案")) 1 else -1
+            }
+            fun tsGiveUp(why: String): Int {
+                tsGaveUp = true; tsChk = -1
+                tsKeep(false); if (a11yOn) a11yBoost(false)
+                agc.stop()
+                val back = if (tsOrig >= 0) tsOrig else liveSource
+                slog('W', "换源[全部无效]：$why；已试方案 ${tsTried.joinToString("、") { tsNames[it] }} 都没能解除目标静音，退回录音源 $back，本次不再自动换；${swCtx(rec)}")
+                micHint = "目标仍被系统静音：已试过的录音方式都无法解除"
+                tsPlan = -1; a11yPrevSrc = -1
+                if (back == liveSource) return 0
+                liveSource = back
+                return if (rebuildRec("换源全部无效，退回原录音源")) 1 else -1
+            }
+            fun tsNextPlan(why: String): Int {
+                for (i in tsPlans.indices) {
+                    if (i in tsTried) continue
+                    val pl = tsPlans[i]
+                    if (pl[0] == liveSource && (pl[1] == 1) == a11yOn) { tsTried += i; continue }
+                    val r = tsSwitch(i, why); if (r != 0) return r
+                }
+                return tsGiveUp(why)
+            }
             fun silWho(): String = runCatching {
                 am?.activeRecordingConfigurations?.filter { it.clientAudioSessionId != (rec?.audioSessionId ?: -1) }
                     ?.joinToString(" ") { "src=${it.clientAudioSource}" + (runCatching { " uid=" + it.javaClass.getMethod("getClientUid").invoke(it) }.getOrDefault("")) }
@@ -1877,6 +2029,22 @@ class InjectorService : Binder {
                     if (!rxOnly && rec == null) {
                         slog('W', "传音：双向（接收注入 + 发送取点=真麦），开本机麦；系统可能因并发录音仲裁静音目标应用，保留无障碍兜底（开 MicMask 无障碍可改善）")
                         if (!startMic()) return
+                    }
+                }
+                // ---- alpha.18：看门狗发现本机录音串进注入通道（或预防）→ 只重建本机录音、换掉源 7，不重新注册注入策略
+                val olr = ownLoopReq
+                if (olr != 0) {
+                    ownLoopReq = 0
+                    if (rec != null && liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+                        avoidVoip = true
+                        if (olr == 1) learnVoipShare("实测 本机与目标都是源 7 时本机录音被路由到设备 25")
+                        slog('W', "换源[${if (olr == 1) "串进注入通道" else "预防串道"}]：" +
+                            (if (olr == 1) "本机录音（源 7）被路由进注入通道（录到的是自己的输出）" else "目标以源 7 开麦，本机已知两路源 7 会共用输入") +
+                            "，只重建本机录音：录音源 7 → 1（原始麦克风，指定机身麦），不重新注册注入策略（第 $ownLoopTries 次）；${swCtx(rec)}")
+                        micHint = "本机录音被路由进注入通道，已改用原始麦克风"
+                        liveSource = android.media.MediaRecorder.AudioSource.MIC
+                        if (!rebuildRec("本机录音串进注入通道")) return
+                        continue
                     }
                 }
                 var got = 0
@@ -1955,6 +2123,7 @@ class InjectorService : Binder {
                 }
                 if (Build.VERSION.SDK_INT >= 29 && System.nanoTime() - silChkT >= 1_000_000_000L) {
                     silChkT = System.nanoTime()
+                    val secPk = agc.takeSecPeak()   // 本秒原始（增益前）电平峰值，-200 = 本秒没读到
                     val sil = runCatching {
                         val sid = rec?.audioSessionId ?: -1
                         am?.activeRecordingConfigurations?.firstOrNull { it.clientAudioSessionId == sid }?.isClientSilenced == true
@@ -2006,8 +2175,7 @@ class InjectorService : Binder {
                     }
                     // 仅接收（没开本机麦）：下面的无障碍兜底 / 被静音重建都与本机录音有关，跳过
                     if (rec != null) {
-                        // 我们没被静音、目标应用却被静音 2 s → 改无障碍录音；改完 3 s 输入比改前底噪低 15 dB 以上 → 判定无效，退回
-                        lvlHist.addLast(liveLevelDb); while (lvlHist.size > 3) lvlHist.removeFirst()
+                        lvlHist.addLast(secPk); while (lvlHist.size > 3) lvlHist.removeFirst()
                         if (preOk && (preOn || preRevoked)) {
                             val risk = echoRisk()
                             if (risk) { riskSec++; safeSec = 0 } else { safeSec++; riskSec = 0 }
@@ -2028,33 +2196,87 @@ class InjectorService : Binder {
                         val ts = targetSilenced()
                         if (lastTgtSil != null && ts != lastTgtSil) slog('I', "目标应用静音 ${lastTgtSil} → $ts ${recDetail()}")
                         lastTgtSil = ts
-                        if (!sil && !a11yOn && !a11yFailed && targetSilenced()) {
+                        val tsAppNow = appRecording()
+                        // 预防：上次实测有效的方案，目标以非通话源开麦且不在通话中 → 直接换（省掉 2 s 静音检测）
+                        if (tsAppNow && !tsAppRec && !sil && !preOn && !tsGaveUp && tsPlan < 0 && tsLearned >= 0 && liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION && !inCall) {
+                            val srcs = targetSources()
+                            if (srcs.isNotEmpty() && android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION !in srcs) {
+                                tsAppRec = true
+                                val r = tsSwitch(tsLearned, "预防：目标以非通话源 ${srcs.joinToString(",")} 开麦，用上次有效的方案")
+                                if (r < 0) return
+                                if (r > 0) continue
+                            }
+                        }
+                        tsAppRec = tsAppNow
+                        // 我们没被静音、目标应用却被静音 2 s → 按方案表换源（alpha.18）
+                        if (!sil && !preOn && !tsGaveUp && tsChk < 0 && ts) {
                             if (++tgtSilSec >= 2) {
                                 tgtSilSec = 0
-                                a11yFloor = lvlHist.maxOrNull() ?: -60f
-                                if (a11yBoost(true)) {
-                                    a11yPrevSrc = liveSource
-                                    slog('W', "目标应用被系统静音${recDetail()}，改无障碍录音：录音源 $liveSource → 6，改前输入 ${"%.0f".format(a11yFloor)}dB")
-                                    liveSource = 6; a11yChkSec = 0; a11yPeak = -200f
-                                    a11yThread = Thread({ try { while (true) { Thread.sleep(3000); a11yBoost(true, quiet = true) } } catch (_: InterruptedException) {} }, "a11y-keep").apply { isDaemon = true; start() }
-                                    if (!rebuildRec("改无障碍录音")) return
-                                    continue
-                                } else a11yFailed = true
+                                val r = tsNextPlan(if (tsPlan < 0) "目标被系统静音" else "方案「${tsNames[tsPlan]}」下目标又被静音")
+                                if (r < 0) return
+                                if (r > 0) continue
                             }
                         } else tgtSilSec = 0
-                        // alpha.6：只在目标应用还在录音时计入判定窗口；目标停录了（用户也不说话），拿那段电平和切换前比必然偏低，会误判无效（M332BF 4 次误判 3 次）
-                        if (a11yOn && a11yChkSec in 0..3 && !appRecording()) {
+                        // 方案判定窗口：只在目标还在录音时计（目标停录了用户也不说话，电平和静音状态都没法判断）
+                        if (tsChk >= 0) {
+                            if (!tsAppNow) {
+                                if (++tsIdle >= 10) { slog('I', "换源：目标应用已停止录音，方案「${tsNames[tsPlan]}」无法判定，先保持"); tsChk = -1; tsIdle = 0 }
+                            } else {
+                                tsIdle = 0; tsChk++
+                                if (secPk > tsOwnPk) tsOwnPk = secPk
+                                if (secPk > -199f) { if (secPk <= -100f) tsZero++ else tsZero = 0 }
+                                val tsNow = targetSilenced()
+                                val r = when {
+                                    sil -> tsNextPlan("方案「${tsNames[tsPlan]}」下本机被系统静音")
+                                    tsZero >= 2 -> tsNextPlan("方案「${tsNames[tsPlan]}」下本机录到纯静音（${"%.0f".format(secPk)}dB）")
+                                    !tsNow -> {
+                                        slog('I', "换源结果[目标解除静音]：方案「${tsNames[tsPlan]}」录音源 $liveSource，本机原始峰值 ${"%.0f".format(tsOwnPk)}dB，自动增益 +${"%.0f".format(agc.gainNowDb())}dB（目标 ${"%.0f".format(agc.targetDb)}dB）；${swCtx(rec)}")
+                                        tsChk = -1
+                                        if (tsLearned != tsPlan) { tsLearned = tsPlan; runCatching { tsLearnFile.writeText("$tsPlan ${tsNames[tsPlan]}\n") } }
+                                        0
+                                    }
+                                    tsChk >= 3 -> tsNextPlan("方案「${tsNames[tsPlan]}」3 s 内目标仍被静音（本机峰值 ${"%.0f".format(tsOwnPk)}dB）")
+                                    else -> 0
+                                }
+                                if (r < 0) return
+                                if (r > 0) continue
+                            }
+                        }
+                        // 本机录到纯静音（-100 dB 以下）而目标在录：源 7 字间降噪本来就会出全 0，所以源 7 只在非通话时、连续 5 s 才算；其他源（原始麦克风不会出纯 0）连续 2 s。
+                        // rec-silent2 23:28:43 起退回源 7 后一直 -120 dB：目标那时还被静音，送出去的全是静音 → 立即换源，不再干等
+                        if (tsChk < 0 && tsAppNow && !sil && secPk > -199f) {
+                            val v7 = liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                            // 源 7 只在「目标被静音」或「已走过换源 / 退回」之后才算（正常时用户停顿 5 s 也会全 0，不能因此换掉回声消除）
+                            if (secPk <= -100f && (!v7 || (!inCall && (ts || tsOrig >= 0)))) ownDeadSec++ else ownDeadSec = 0
+                            if (ownDeadSec >= (if (v7) 5 else 2) && ownDeadSwitches < 3) {
+                                ownDeadSec = 0; ownDeadSwitches++
+                                val next = if (v7 || liveSource == 9) 1 else 9
+                                slog('W', "换源[本机纯静音]：录音源 $liveSource 目标在录时连续 ${if (v7) 5 else 2} s 只有 ${"%.0f".format(secPk)}dB，改用录音源 $next 重建（第 $ownDeadSwitches 次）；${swCtx(rec)}")
+                                micHint = "麦克风只录到静音，正在换录音方式"
+                                if (v7) avoidVoip = true
+                                liveSource = next
+                                if (!rebuildRec("本机纯静音换源")) return
+                                continue
+                            }
+                        } else ownDeadSec = 0
+                        // 本机被别的应用抢麦后改的无障碍录音（下面 sil 分支）：判定窗口内只看本机是否录到声音；电平低用自动增益补（alpha.18 起不再因电平低退回）
+                        if (a11yOn && tsPlan < 0 && a11yChkSec in 0..3 && !tsAppNow) {
                             if (++a11yIdle >= 10) { slog('I', "无障碍录音：目标应用已停止录音，无法判定，保持源 6"); a11yChkSec = -1; a11yIdle = 0 }
-                        } else if (a11yOn && a11yChkSec in 0..3) {
+                        } else if (a11yOn && tsPlan < 0 && a11yChkSec in 0..3) {
                             a11yIdle = 0
-                            if (a11yChkSec > 0) a11yPeak = maxOf(a11yPeak, liveLevelDb)
+                            if (a11yChkSec > 0) a11yPeak = maxOf(a11yPeak, secPk)
                             if (++a11yChkSec > 3) {
-                                if (a11yPeak < a11yFloor - 15f || a11yPeak < -80f) {
-                                    slog('W', "无障碍录音输入只有 ${"%.0f".format(a11yPeak)}dB（改前 ${"%.0f".format(a11yFloor)}dB），退回录音源 $a11yPrevSrc")
-                                    a11yThread?.interrupt(); a11yThread = null; a11yBoost(false); a11yFailed = true
+                                if (a11yPeak <= -100f) {
+                                    slog('W', "无障碍录音只录到纯静音（${"%.0f".format(a11yPeak)}dB），退回录音源 $a11yPrevSrc；${swCtx(rec)}")
+                                    a11yThread?.interrupt(); a11yThread = null; a11yBoost(false); a11yFailed = true; agc.stop()
                                     if (a11yPrevSrc >= 0) liveSource = a11yPrevSrc
                                     if (!rebuildRec("无障碍录音无效")) return
                                     continue
+                                } else if (a11yPeak < a11yFloor - 10f) {
+                                    val g0 = (a11yFloor - a11yPeak).coerceIn(0f, 30f)
+                                    agc.start(a11yFloor, g0)
+                                    slog('I', "无障碍录音输入偏低：${"%.0f".format(a11yPeak)}dB（改前 ${"%.0f".format(a11yFloor)}dB），保持源 6，开自动增益 +${"%.0f".format(g0)}dB")
+                                    a11yChkSec = -1
                                 } else { slog('I', "无障碍录音正常：输入 ${"%.0f".format(a11yPeak)}dB"); a11yChkSec = -1 }
                             }
                         }
@@ -2108,6 +2330,8 @@ class InjectorService : Binder {
                 }
                 rdMax = maxOf(rdMax, System.nanoTime() - tr0)
                 // ---- 软件回声消除（AEC3）：在 micRing / 降噪 / PitchShifter / RVC 之前
+                // alpha.18：自动增益（只在换到低增益录音源后启用；未启用时只量每秒原始电平峰值）。检测类逻辑在上面已用原始 inBuf 做完
+                if (rec != null) agc.process(inBuf, hop)
                 var mic = inBuf
                 if (tuneAec != 0) {
                     val why = when {
@@ -2287,7 +2511,9 @@ class InjectorService : Binder {
                     if (now - statT >= 1_000_000_000L) {
                         val rc = recCount()
                         slog('M', "live/s mic=${"%.0f".format(liveLevelDb)}dB readMax=${rdMax / 1_000_000}ms writeMax=${wrMax / 1_000_000}ms " +
-                            "outBuf=${obMin * 1000 / SR}~${obMax * 1000 / SR}ms 断流+${underruns - lastUnder} 积压mic=${micRing.size() * 1000 / SR}ms 目标在录=$rc" + (if (rec == null) " 本机麦=关（仅接收）" else ""))
+                            "outBuf=${obMin * 1000 / SR}~${obMax * 1000 / SR}ms 断流+${underruns - lastUnder} 积压mic=${micRing.size() * 1000 / SR}ms 目标在录=$rc" + (if (rec == null) " 本机麦=关（仅接收）" else "") +
+                            // alpha.18：mic= 是这一刻 10 ms 的快照（源 7 字间降噪常为 -120），micPk= 是上一整秒的原始峰值；src= 本机录音源；增益= 自动增益（开着才有）
+                            (if (rec != null) " micPk=${lvlHist.lastOrNull()?.let { "%.0f".format(it) } ?: "?"}dB src=$liveSource" + (if (agc.enabled) " 增益=+${"%.0f".format(agc.gainNowDb())}dB" else "") else ""))
                         if (rc != lastRec) { slog('I', "目标录音数 $lastRec → $rc ${recDetail()}"); lastRec = rc }
                         if (shmActive) shmReport(rc)
                         statT = now; rdMax = 0; wrMax = 0; obMin = Int.MAX_VALUE; obMax = 0; lastUnder = underruns
@@ -2475,7 +2701,6 @@ class InjectorService : Binder {
     private fun routeCheck(inCall: Boolean, ownRec: android.media.AudioRecord?) {
         if (policy == null || cycling || !running) return
         val now = System.nanoTime()
-        if (retakeCount >= 2 || now - retakeLastNs < 1_500_000_000L) return
         val tg = runCatching {
             val list = am?.activeRecordingConfigurations ?: return
             val gu = android.media.AudioRecordingConfiguration::class.java.getMethod("getClientUid")
@@ -2487,8 +2712,21 @@ class InjectorService : Binder {
             android.media.AudioDeviceInfo.TYPE_USB_HEADSET, android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, 26)
         val ownDev = runCatching { ownRec?.routedDevice?.type }.getOrNull()
         val tgOnMic = tg.any { runCatching { it.audioDevice?.type }.getOrNull() in realMic }
+        // alpha.18：本机录音被路由进注入通道 = 本机与目标都用源 7（通话），共用一路 VOIP_TX 输入（AOSP 14 AudioPolicyManager::getInputForDevice：
+        // 该输入配置不能再开新流时复用已在录的输入），整条输入的设备由优先级最高的客户端（目标）决定 → 注入设备 25。
+        // 重新注册策略解决不了（old-dy / douyin-silent2 实测每 1.5 s 抢一次、目标被反复重路由，抖音录 6 s 回放只剩约 2 s），
+        // 所以改为只重建本机录音、换掉源 7（不动注入策略和注入轨道）；本机已不是源 7 仍串道（每次目标开麦最多 2 次）才退回重新注册策略
+        if (ownRec != null && liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION && ownLoopReq == 0 &&
+            (ownDev == sub || (voipShareKnown() && tg.any { it.clientAudioSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION }))) {
+            if (now - ownLoopLastNs >= 1_500_000_000L) {
+                ownLoopLastNs = now; ownLoopTries++
+                ownLoopReq = if (ownDev == sub) 1 else 2
+            }
+            return
+        }
+        if (retakeCount >= 2 || now - retakeLastNs < 1_500_000_000L) return
         val why = when {
-            ownDev == sub -> "本机录音被路由进注入通道（录到的是自己的输出）"
+            ownDev == sub -> "本机录音被路由进注入通道（录到的是自己的输出），本机录音源 $liveSource 已不是通话源"
             inCall && tgOnMic -> "通话中目标应用仍在真麦上（没被注入）"
             else -> return
         }

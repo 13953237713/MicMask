@@ -101,7 +101,8 @@ object LinkTailscale {
         CrashGuard.diedIn(ctx, CrashGuard.COMP_TAILSCALE)?.let { m ->
             L.w("传音：Tailscale：上次插件在加载 / 启动中崩溃（$m），已自动关闭远程连接")
             if (on) { prefs()?.edit()?.putBoolean("ts_on", false)?.putString("ts_ok", "")?.apply(); on = false }
-            upd { it.copy(notice = tr("Tailscale 插件上次在加载时崩溃，已自动关闭远程连接。可在「设置 › 日志」导出日志发给开发者；插件更新后再打开。")) }
+            val why = TsProc.lastPanic(ctx.filesDir)?.let { reasonText(it) }
+            upd { it.copy(notice = if (why != null) tr("Tailscale 插件上次崩溃，已自动关闭远程连接。原因：{0}", why) else tr("Tailscale 插件上次在加载时崩溃，已自动关闭远程连接。可在「设置 › 日志」导出日志发给开发者；插件更新后再打开。")) }
             toastLater(tr("Tailscale 插件上次崩溃，已自动关闭远程连接"))
         }
         upd { it.copy(enabled = on) }
@@ -116,6 +117,12 @@ object LinkTailscale {
             }
             else -> { val g = ++gen; Thread({ runCatching { Thread.sleep(3000); if (g == gen) bringUp(g, false) }.onFailure { fail(g, it) } }, "mm-ts").apply { isDaemon = true; start() } }
         }
+    }
+
+    /** 已知崩溃原因的人话说明（其余原样给出 panic 行） */
+    private fun reasonText(panic: String): String = when {
+        "no safe place found to store log state" in panic -> tr("插件找不到可写的日志目录（{0}）。本版本已在启动插件前准备好目录，点「重试」；仍失败请导出日志", panic)
+        else -> panic
     }
 
     private fun toastLater(m: String) {
@@ -135,11 +142,16 @@ object LinkTailscale {
         node = null
         dropAdapter(); unwatchNet()
         LinkHub.refreshIps()
+        // 第 6 轮：读 :ts 的 stderr 最后一个 panic 行，给出具体原因（alpha.17 实测：logpolicy「no safe place found to store log state」）
+        val why = TsProc.lastPanic(ctx.filesDir)
+        if (why != null) L.w("传音：Tailscale：插件崩溃原因：$why")
+        val whyUi = why?.let { reasonText(it) }
         if (inLoad != null) {
             prefs()?.edit()?.putBoolean("ts_on", false)?.putString("ts_ok", "")?.apply()
-            upd { TsUi(enabled = false, pluginVersion = it.pluginVersion, notice = tr("Tailscale 插件加载时崩溃，已自动关闭远程连接（App 没有受影响）。可在「设置 › 日志」导出日志发给开发者。")) }
+            upd { TsUi(enabled = false, pluginVersion = it.pluginVersion, notice = if (whyUi != null) tr("Tailscale 插件崩溃，已自动关闭远程连接（App 没有受影响）。原因：{0}", whyUi)
+                else tr("Tailscale 插件加载时崩溃，已自动关闭远程连接（App 没有受影响）。可在「设置 › 日志」导出日志发给开发者。")) }
             if (wasOn) toastLater(tr("Tailscale 插件崩溃，已自动关闭远程连接"))
-        } else if (wasOn) upd { it.copy(phase = ERROR, progress = -1f, loginUrl = null, message = tr("插件进程意外退出（可能崩溃）。点「重试」重新启动")) }
+        } else if (wasOn) upd { it.copy(phase = ERROR, progress = -1f, loginUrl = null, message = if (whyUi != null) tr("插件崩溃：{0}。点「重试」重新启动", whyUi) else tr("插件进程意外退出（可能崩溃）。点「重试」重新启动")) }
         // 系统要过一会儿才记下退出原因：稍后整理成崩溃报告（含 :ts 的 stderr 尾部）
         Thread({ runCatching { Thread.sleep(2000); CrashGuard.collectExits(ctx) } }, "mm-ts-exit").apply { isDaemon = true; start() }
     }

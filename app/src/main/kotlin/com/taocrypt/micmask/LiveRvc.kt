@@ -57,6 +57,12 @@ class LiveRvc(private val open0: (String) -> Any?) {
     /** 音频进出：shell 进程里直接读写环形缓冲 */
     interface Io { fun pull(max: Int): ShortArray; fun push(pcm: ShortArray) }
     @Volatile var io: Io? = null
+    /**
+     * 每块完成回调（第 6 轮，传音推理节点打点用；默认 null 不影响本机变声）：[inEnd] = 这块输入在「已拉取样本」计数里的终点，
+     * [len] = 块长（样本），[tAvailNs]/[tStartNs]/[tEndNs] = 块凑齐 / 开始推理 / 输出推送完（System.nanoTime），[gated] = 静音块（没推理）。在合成线程回调
+     */
+    @Volatile var blockTrace: ((inEnd: Long, len: Int, tAvailNs: Long, tStartNs: Long, tEndNs: Long, gated: Boolean) -> Unit)? = null
+    private var pulledTotal = 0L
 
     // 档位由选中的合成器决定：标准 LEN=35（每步 0.3 s）/ 省电 LEN=55（每步 0.5 s，延迟 +0.2 s，算力约省 40%）
     @Volatile var LEN = 35; private set
@@ -191,7 +197,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             throw IllegalStateException("该音色是 RVC v1 模型，需要新版基础模型（hubert）。请在「模型」页重新下载该音色（会自动更新基础模型）")
     }
 
-    @Volatile var semis: Int = 0
+    @Volatile var semis: Float = 0f
 
     // ---- 高级（实时变声页「高级」可调）
     /** 0=自动（测速选）1=标准 2=省电 3=高级 0.25s（标准档模型每 0.25 s 推一次，只手动选） */
@@ -634,7 +640,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         startT = System.nanoTime(); synchronized(trouble) { trouble.clear() }
         // 上次运行高级 0.25s 跟不上退回了标准：重新开始时恢复
         if (tier == 3 && LEN == 35 && CUT == 0 && netG != null) { CUT = 5; L.i("live 高级 0.25s：恢复每步 ${BLOCK * 10}ms"); onConfig?.invoke(BLOCK * 10) }
-        java.util.Arrays.fill(history, 0f); fresh = 0; sinceSub = 0; dnFresh = true; tgIn.reset(); tgOut.reset(); prevTail = null; dropped = 0; gated = 0; blkSeq = 0; synchronized(this) { wFeat.clear(); wSyn.clear(); wLag.clear(); nBlocks = 0; nOver = 0 }
+        java.util.Arrays.fill(history, 0f); fresh = 0; sinceSub = 0; pulledTotal = 0; dnFresh = true; tgIn.reset(); tgOut.reset(); prevTail = null; dropped = 0; gated = 0; blkSeq = 0; synchronized(this) { wFeat.clear(); wSyn.clear(); wLag.clear(); nBlocks = 0; nOver = 0 }
         spk.reset(); focus?.reset()
         synExec.execute { outGain = 1f; hint.reset() }
         // 停了一阵再开始（没重新 load）：首块到来前在特征线程上先跑一遍热身，与首块录音并行
@@ -869,6 +875,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             }
             if (raw.isEmpty()) { try { Thread.sleep(15) } catch (_: InterruptedException) { return }; continue }
             if (got.isEmpty()) continue   // 聚焦：样本还在处理线程 / Alkove 的 16 ms 跳里
+            pulledTotal += got.size
             // 滚动进历史窗
             val n = got.size
             if (n >= WIN48) {
@@ -896,7 +903,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 val win = history.copyOf()
                 inflight.incrementAndGet()
                 val adv = sinceSub; sinceSub = 0
-                submit(win, id, System.nanoTime(), adv, spk.mark())
+                submit(win, id, System.nanoTime(), adv, spk.mark(), pulledTotal - fresh)
             }
         }
     }
@@ -915,7 +922,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
     }
 
     /** 跳过推理的块（静音门限 / 声纹门限）：送一块静音，按最近一块真实推理的延迟送出 */
-    private fun emitSilence(tAvail: Long) {
+    private fun emitSilence(tAvail: Long, inEnd: Long = -1L, tStart: Long = tAvail) {
         // 静音块也要按真实推理的延迟送出：否则静音→说话时输出时间轴突然往后跳一个推理延迟（~360ms），
         // shell 侧先断流再积压，积压被裁掉就是「说到一半被吞」（alpha103 真机日志）
         synExec.execute {
@@ -925,13 +932,14 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 if (waitMs > 0) Thread.sleep(minOf(waitMs, BLOCK * 20L))
                 outGain = 1f
                 emit(FloatArray(OUT * UPP))
+                if (inEnd >= 0) blockTrace?.let { cb -> runCatching { cb(inEnd, BLOCK_S, tAvail, tStart, System.nanoTime(), true) } }
             } catch (_: InterruptedException) {
             } finally { inflight.decrementAndGet() }
         }
     }
 
     /** [vpEnd] = 该块在声纹门限缓冲里的结束位置（SpeakerGate.mark） */
-    private fun submit(win48raw: FloatArray, id: Long, tAvail: Long, adv: Int = BLOCK_S, vpEnd: Long = -1L) {
+    private fun submit(win48raw: FloatArray, id: Long, tAvail: Long, adv: Int = BLOCK_S, vpEnd: Long = -1L, inEnd: Long = -1L) {
         val sh = semis
         featExec.execute {
             try {
@@ -956,7 +964,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 if (!loud && gateHold == 0) {
                     gated++
                     if (gated % 10 == 1L) L.m("live 块#$id 静音（${"%.0f".format(db)}dB < $gateDb）跳过推理")
-                    emitSilence(tAvail)
+                    emitSilence(tAvail, inEnd, t0)
                     return@execute
                 }
                 // 声纹门限：静音门限放行的块，与 HuBERT/RMVPE 并行算声纹（约每 2 块算一次），合成前取结果
@@ -992,7 +1000,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 val vpLow = spk.active && !spk.pass(vpEnd)
                 if (vpLow && SpeakerGate.ATTEN_DB <= -60f) {
                     if (spk.blocked % 10 == 1L) L.m("live 块#$id 声纹不符（放行阈值 ${"%.2f".format(spk.threshold)}），跳过合成、输出静音")
-                    emitSilence(tAvail)
+                    emitSilence(tAvail, inEnd, t0)
                     return@execute
                 }
                 if (vpLow && spk.blocked % 10 == 1L) L.m("live 块#$id 声纹不符（放行阈值 ${"%.2f".format(spk.threshold)} / 拦截 ${"%.2f".format(spk.blockThreshold)}），压低 ${SpeakerGate.ATTEN_DB.toInt()}dB")
@@ -1014,6 +1022,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                         val t2 = System.nanoTime()
                         emit(y)
                         val t3 = System.nanoTime()
+                        if (inEnd >= 0) blockTrace?.let { cb -> runCatching { cb(inEnd, BLOCK_S, tAvail, t0, t3, false) } }
                         var pk = 0f; for (v in y) pk = maxOf(pk, kotlin.math.abs(v))
                         val lag = (t3 - tAvail) / 1_000_000
                         L.m("live 块#$id in=${"%.0f".format(db)}dB 等待=${waitFeat}ms 重采样=${(tH - t0) / 1_000_000} hubert=${(tR - tH) / 1_000_000}${if (idxMs > 0) "(检索 $idxMs)" else ""} rmvpe=${(tE - tR) / 1_000_000} 特征=${featMs} " +

@@ -81,7 +81,7 @@ mm::MmSlot* claim(mm::MmStat* st, int uid, const char* name) {
             }
             if (!s.pid.compare_exchange_strong(cur, self, std::memory_order_acq_rel)) continue;
             s.uid.store(uint32_t(uid)); s.hookMask.store(0); s.stage.store(0); s.error.store(0); s.rate.store(0);
-            s.lastReadNs.store(0); s.reads.store(0); s.frames.store(0); s.underrun.store(0); s.skipped.store(0); s.passthru.store(0);
+            s.lastReadNs.store(0); s.reads.store(0); s.frames.store(0); s.underrun.store(0); s.skipped.store(0); s.passthru.store(0); s.smoothed.store(0);
             memset(s.pkg, 0, sizeof(s.pkg));
             strncpy(s.pkg, name, sizeof(s.pkg) - 1);
             return &s;

@@ -105,7 +105,7 @@ data class UiState(
     val library: List<TtsLibrary.Entry> = emptyList(),
 
     // 参数
-    val pitchShift: Int = 0,
+    val pitchShift: Float = 0f,
     val indexRate: Float = 0.3f,
     val protect: Float = 0.33f,
     val sid: Int = 0,
@@ -272,8 +272,8 @@ data class UiState(
 )
 
 private typealias FxChain = com.taocrypt.micmask.inject.FxChain
-const val GAIN_MIN = -12f
-const val GAIN_MAX = 18f
+const val GAIN_MIN = -24f
+const val GAIN_MAX = 24f
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -330,6 +330,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 传音：接收端注入沿用实时变声的目标应用与录音源
         com.taocrypt.micmask.link.LinkHub.init(ctx)
         com.taocrypt.micmask.link.LinkHub.vcEngineFactory = { linkVcEngine() }
+        // 第 6 轮：节点「降噪跟随本机」；请求方把本机声纹门限交给节点
+        com.taocrypt.micmask.link.LinkHub.localDenoise = { aiDnIn() }
+        com.taocrypt.micmask.link.LinkHub.vcVoiceprint = {
+            val d = if (vpOn()) Voiceprint.load(ctx) else null
+            d?.let { com.taocrypt.micmask.link.MmVcVp(true, vpThr(), it.emb) }
+        }
         com.taocrypt.micmask.link.LinkHub.targetProvider = {
             liveTarget() to (if (_state.value.liveAec) android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION else android.media.MediaRecorder.AudioSource.MIC)
         }
@@ -387,7 +393,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         val s = _state.value
         _state.value = s.copy(
-            pitchShift = prefs.getInt("pitch", 0),
+            pitchShift = readPitchPref(),
             indexRate = prefs.getFloat("indexRate", 0.3f),
             protect = prefs.getFloat("protect", 0.33f),
             sid = prefs.getInt("sid", 0),
@@ -700,7 +706,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    fun setPitch(v: Int) { prefs.edit().putInt("pitch", v).apply(); _state.value = _state.value.copy(pitchShift = v) }
+    fun setPitch(v: Float) {
+        val x = (Math.round(v.coerceIn(-24f, 24f) * 10f) / 10f)
+        prefs.edit().putFloat("pitch", x).apply(); _state.value = _state.value.copy(pitchShift = x)
+    }
+    /** 文件变调 pref：旧版存 Int，新版存 Float；读到旧整数值时原样迁移为浮点 */
+    private fun readPitchPref(): Float {
+        val raw = prefs.all["pitch"]
+        return when (raw) {
+            is Float -> raw
+            is Int -> raw.toFloat().also { prefs.edit().remove("pitch").putFloat("pitch", it).apply() }
+            is Long -> raw.toFloat().also { prefs.edit().remove("pitch").putFloat("pitch", it).apply() }
+            else -> 0f
+        }.coerceIn(-24f, 24f)
+    }
     fun setIndexRate(v: Float) { prefs.edit().putFloat("indexRate", v).apply(); _state.value = _state.value.copy(indexRate = v) }
     fun setProtect(v: Float) { prefs.edit().putFloat("protect", v).apply(); _state.value = _state.value.copy(protect = v) }
     fun setSid(v: Int) { prefs.edit().putInt("sid", v).apply(); _state.value = _state.value.copy(sid = v) }
@@ -709,7 +728,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 文件变声参数恢复默认（变调/检索/保护/说话人/重叠/线程） */
     fun resetFileParams() {
         prefs.edit().remove("pitch").remove("indexRate").remove("protect").remove("sid").remove("overlap").remove("useIndex").remove("threads").apply()
-        _state.value = _state.value.copy(pitchShift = 0, indexRate = 0.3f, protect = 0.33f, sid = 0, overlap = 64, useIndex = true, threads = 0)
+        _state.value = _state.value.copy(pitchShift = 0f, indexRate = 0.3f, protect = 0.33f, sid = 0, overlap = 64, useIndex = true, threads = 0)
     }
     fun setThreads(v: Int) { prefs.edit().putInt("threads", v).apply(); _state.value = _state.value.copy(threads = v) }
 
@@ -820,10 +839,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         e.pickCache = File(ctx.filesDir, "pick_node_$voice.txt")
         e.tune(tu.aiTier, tu.aiGate, tu.aiFeatTh, tu.aiSynTh); e.setVocoder(aiTuneVoc())
         e.indexRate = aiIndex(); e.rmsFollow = aiRms(); e.formant = aiFormant(); e.phaseLock = aiPhaseLock()
-        e.semis = prefs.getFloat("ai_semis", 0f).toInt()
+        e.semis = prefs.getFloat("ai_semis", 0f)
         return object : com.taocrypt.micmask.link.LinkHub.VcEngine {
             private val inq = java.util.ArrayDeque<ShortArray>()
+            /** 每个排队块结束处的请求方位置（与 inq 一一对应） */
+            private val inqPos = java.util.ArrayDeque<Int>()
             private var inN = 0
+            /** 已拉取样本计数 → 请求方位置（每次拉取一条：[拉取计数终点, 请求方位置终点]），打点对齐用 */
+            private val pullMap = java.util.ArrayDeque<LongArray>()
+            private var pulled = 0L
+            @Volatile private var pushed = 0L
+            @Volatile private var lastPushStart = 0L
+            override var onBlock: ((Long, Long, Long, Long, Boolean, Long) -> Unit)? = null
+            private fun reqOf(x: Long): Long? = synchronized(inq) {
+                for (e in pullMap) if (e[0] >= x) return e[1] - (e[0] - x)
+                null
+            }
             @Volatile private var blk = 300
             @Volatile private var started = false
             override val voice: String = voice
@@ -835,22 +866,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     override fun pull(max: Int): ShortArray = synchronized(inq) {
                         if (inN == 0) return ShortArray(0)
                         val n = minOf(max, inN); val o = ShortArray(n); var k = 0
+                        var endPos = 0L
                         while (k < n) { val h = inq.peekFirst() ?: break
+                            val hp = inqPos.peekFirst() ?: 0
                             val m = minOf(h.size, n - k); System.arraycopy(h, 0, o, k, m); k += m
-                            if (m == h.size) inq.removeFirst() else { inq.removeFirst(); inq.addFirst(h.copyOfRange(m, h.size)) } }
-                        inN -= k; if (k == n) o else o.copyOf(k)
+                            endPos = (hp.toLong() and 0xffffffffL) - (h.size - m)
+                            if (m == h.size) { inq.removeFirst(); inqPos.removeFirst() } else { inq.removeFirst(); inq.addFirst(h.copyOfRange(m, h.size)) } }
+                        inN -= k; pulled += k
+                        pullMap.addLast(longArrayOf(pulled, endPos)); while (pullMap.size > 400) pullMap.removeFirst()
+                        if (k == n) o else o.copyOf(k)
                     }
-                    override fun push(pcm: ShortArray) = out(pcm)
+                    override fun push(pcm: ShortArray) { lastPushStart = pushed; pushed += pcm.size; out(pcm) }
+                }
+                e.blockTrace = { inEnd, len, _, t0, t1, gated ->
+                    val a = reqOf(inEnd - len); val b = reqOf(inEnd)
+                    if (a != null && b != null) {
+                        val nowMs = System.currentTimeMillis(); val nowNs = System.nanoTime()
+                        onBlock?.invoke(a, b, nowMs - (nowNs - t0) / 1_000_000, nowMs - (nowNs - t1) / 1_000_000, gated, lastPushStart)
+                    }
                 }
                 e.load({ m -> onStage(m) })
                 blk = e.BLOCK * 10
-                synchronized(inq) { inq.clear(); inN = 0 }   // 加载期间攒的原声丢掉，从现在开始实时处理
+                synchronized(inq) { inq.clear(); inqPos.clear(); inN = 0; pullMap.clear(); pulled = 0 }   // 加载期间攒的原声丢掉，从现在开始实时处理
                 started = true
                 e.start()
                 L.i("传音：为对方变声 引擎开始：音色 $voice 档位 ${tu.aiTier} 块 ${blk}ms ${e.benchSummary}")
             }
-            override fun feed(pcm: ShortArray) { if (!started) return; synchronized(inq) { inq.addLast(pcm.copyOf()); inN += pcm.size; while (inN > LiveRvc.SR) inN -= inq.removeFirst().size } }
-            override fun stop() { started = false; runCatching { e.stop() }; runCatching { e.release() } }
+            override fun feed(pcm: ShortArray, endPos: Int) { if (!started) return; synchronized(inq) { inq.addLast(pcm.copyOf()); inqPos.addLast(endPos); inN += pcm.size; while (inN > LiveRvc.SR) { inN -= inq.removeFirst().size; inqPos.removeFirst() } } }
+            override fun stop() { started = false; e.blockTrace = null; runCatching { e.stop() }; runCatching { e.release() } }
+            override fun configure(denoise: Boolean, gateOn: Boolean, vp: com.taocrypt.micmask.link.MmVcVp?): String {
+                e.denoiseIn = denoise
+                e.gateDb = if (gateOn) tu.aiGate.coerceIn(-80f, LiveRvc.GATE_MAX) else -80f
+                val vpOk = vp != null && vp.emb.size == SpeakerEmbedder.DIM && Voiceprint.modelReady(ctx)
+                e.voiceprint(vpOk, vp?.thr ?: SpeakerGate.DEFAULT_THR, if (vpOk) vp!!.emb else null)
+                return "降噪 ${if (denoise) "开" else "关"} · 静音门限 ${if (gateOn) "${"%.0f".format(e.gateDb)} dB（静音块不推理，直接回静音）" else "关（每块都推理）"} · " +
+                    when { vp == null -> "声纹门限 关（对方没开或本机关了「用对方的声纹」）"; !Voiceprint.modelReady(ctx) -> "声纹门限 跳过（本机没下载声纹模型）"
+                        vp.emb.size != SpeakerEmbedder.DIM -> "声纹门限 跳过（声纹维度 ${vp.emb.size} 不符）"; else -> "声纹门限 用对方声纹，阈值 ${"%.2f".format(vp.thr)}" }
+            }
         }
     }
 
@@ -883,7 +935,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 当前转换参数的签名：AI=音色+音高+档位，普通=音调+效果 */
     private fun clipSig(mode: Int): String {
         val st = _state.value
-        return if (mode == 0) "0|${ModelStore.currentVoice(ctx)}|${prefs.getFloat("ai_semis", 0f).toInt()}|${st.aiTier}|${st.aiGate}|${st.aiFeatTh}|${st.aiSynTh}|${aiIndex()}"
+        return if (mode == 0) "0|${ModelStore.currentVoice(ctx)}|${prefs.getFloat("ai_semis", 0f)}|${st.aiTier}|${st.aiGate}|${st.aiFeatTh}|${st.aiSynTh}|${aiIndex()}"
         else "1|${st.pitchSemis}|${st.fx.joinToString(",")}"
     }
 
@@ -926,7 +978,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         e.indexRate = aiIndex()
                         e.rmsFollow = aiRms(); e.formant = aiFormant()
                         if (e.phaseLock != aiPhaseLock()) { e.phaseLock = aiPhaseLock(); e.release() }
-                        e.semis = prefs.getFloat("ai_semis", 0f).toInt()
+                        e.semis = prefs.getFloat("ai_semis", 0f)
                         _state.value = _state.value.copy(clipStage = tr("加载模型"))
                         e.load({ m -> _state.value = _state.value.copy(clipStage = m) })
                         _state.value = _state.value.copy(clipStage = tr("AI 变声"))
@@ -1096,7 +1148,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return
             }
             LiveService.onStop = { stopAll() }
-            LiveService.start(ctx, liveTarget(), _state.value.liveSemis.toInt(), src, cb)
+            LiveService.start(ctx, liveTarget(), _state.value.liveSemis, src, cb)
             statLiveStart()
         } else {
             LiveService.onStop = { stopAll() }
@@ -3169,12 +3221,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 分享/打开方式进来的文件：模型类导入，音频送去文件变声；返回要打开的子页面（null=留在当前页） */
-    fun handleShared(uris: List<Uri>): String? {
+    /** 返回要打开的二级页；"@sfx" = 跳到音效包页（[toSfx] = 用户选的是「导入到 MicMask 音效包」） */
+    fun handleShared(uris: List<Uri>, toSfx: Boolean = false): String? {
         fun nameOf(u: Uri) = (runCatching { AudioIo.displayName(ctx, u) }.getOrNull() ?: u.lastPathSegment ?: "").lowercase()
         val names = uris.associateWith { nameOf(it) }
-        val models = uris.filter { names[it]!!.let { n -> n.endsWith(".onnx") || n.endsWith(".zip") || n.endsWith(".index") || n.endsWith(".bin") } }
-        val pth = uris.filter { names[it]!!.endsWith(".pth") }
-        val audio = uris - models.toSet() - pth.toSet()
+        // 第 6 轮：.mim3（音效包）不管从哪个入口进来都导入音效包；选了「导入到音效包」时 mp3 等音频加进「我的音效」分组
+        val mim3 = uris.filter { names[it]!!.endsWith(".mim3") || (toSfx && SoundBoard.isMim3(ctx, it)) }
+        if (mim3.isNotEmpty() || toSfx) {
+            val rest = uris - mim3.toSet()
+            L.i("分享导入音效包：.mim3 ${mim3.size} 个，音频 ${rest.size} 个")
+            setSfxTab(0)
+            if (mim3.isNotEmpty()) importSounds(mim3, fx = true)
+            if (rest.isNotEmpty()) importToGroup(rest, tr("我的音效"))
+            if (rest.isEmpty() || toSfx) return "@sfx"
+        }
+        val others = uris - mim3.toSet()
+        val models = others.filter { names[it]!!.let { n -> n.endsWith(".onnx") || n.endsWith(".zip") || n.endsWith(".index") || n.endsWith(".bin") } }
+        val pth = others.filter { names[it]!!.endsWith(".pth") }
+        val audio = others - models.toSet() - pth.toSet()
         L.i("分享导入：模型 ${models.size} 个，pth ${pth.size} 个，其他 ${audio.size} 个（${names.values.joinToString().take(200)}）")
         if (models.isNotEmpty() || pth.isNotEmpty()) importModelFiles(models + pth)
         if (audio.isNotEmpty()) {

@@ -32,9 +32,13 @@ class MmLinkConfig(
     val opusBitrate: Int = MmOpusEncoder.DEFAULT_BITRATE,
     /** 发送编码跟随接收方偏好（默认，「接收方偏好优先」）；false = 固定用本端 [preferCodec] */
     val followPeerCodec: Boolean = true,
+    /** 「隧道内不加密」（第 6 轮）：只有这条连接确实在 VPN / tailnet 隧道里（[MmNet.tunnelOf]）才声明 CAP_PLAIN；双方都声明才走明文 */
+    val plainInTunnel: Boolean = false,
+    /** 额外能力位（第 6 轮：CAP_MON = 支持回传监听流） */
+    val extraCaps: Int = 0,
 ) {
     val caps get() = capsFor(intent)
-    fun capsFor(intent: Int) = MmCaps(intent or MmLink.CAP_OPUS or MmLink.CAP_PCM or MmLink.CAP_PREF_RX, preferCodec, opusBitrate)
+    fun capsFor(intent: Int) = MmCaps(intent or MmLink.CAP_OPUS or MmLink.CAP_PCM or MmLink.CAP_PREF_RX or extraCaps, preferCodec, opusBitrate)
 }
 
 /**
@@ -74,6 +78,12 @@ interface MmSessionListener {
     fun onCaps(s: MmSession, peer: MmCaps) {}
     /** 对方（推理节点）发来的状态（第 5 轮 M_VC） */
     fun onVc(s: MmSession, st: MmVcStat) {}
+    /** 推理节点延迟打点（第 6 轮 M_VC_MARK；请求方收到回应 / 节点收到请求） */
+    fun onVcMark(s: MmSession, m: MmVcMark) {}
+    /** 请求方发来的声纹门限参数（第 6 轮 M_VC_VP，节点收） */
+    fun onVcVp(s: MmSession, vp: MmVcVp) {}
+    /** 对方回传的监听流（第 6 轮，AF_MON 帧，已解码 10 ms）：只当耳返，不注入 / 不外放。[originTs] = 本端当初发出时的样本位置 */
+    fun onMonitor(s: MmSession, pcm: ShortArray, originTs: Int) {}
     fun onClosed(s: MmSession, reason: String) {}
 }
 
@@ -118,6 +128,23 @@ class MmSession internal constructor(
     @Volatile var heartbeatMs = HEARTBEAT_MS; private set
     @Volatile var udpProbesTx = 0L; private set
     @Volatile var udpProbesRx = 0L; private set
+    /** 这条连接所在的隧道（Tailscale / ZeroTier / EasyTier / VPN），空 = 局域网 / 公网直连（第 6 轮） */
+    val tunnel: String = testTunnel ?: runCatching { MmNet.tunnelOf(sock.inetAddress, sock.localAddress) }.getOrDefault("")
+    /** 本端声明了 CAP_PLAIN（用户允许 + 确实在隧道里） */
+    val plainAllowed get() = cfg.plainInTunnel && tunnel.isNotEmpty()
+    /** 音频实际走明文：双方都声明 CAP_PLAIN */
+    val plain get() = plainAllowed && peerCaps?.let { it.flags and MmLink.CAP_PLAIN != 0 } == true
+    val encrypted get() = !plain
+    /** 本端最近发出的一帧之后的样本位置（发送端 ts） */
+    val txPos get() = tsSamples
+    /** 最近交给 [MmSessionListener.onPcm] 那一帧的结束位置（对方发送端 ts；PLC 补的帧按 +10 ms 推算） */
+    @Volatile var rxPos = 0; private set
+    /** 每发出一帧回调（发送线程，[pos] = 这帧起始位置）：推理节点打点用，不要阻塞 */
+    @Volatile var txHook: ((pos: Int, tMs: Long) -> Unit)? = null
+    /** 监听流（耳返）往返：本端发出 → 对方回传到达（毫秒，最近值）；没有 −1 */
+    @Volatile var monLatencyMs = -1; private set
+    @Volatile var monFrames = 0L; private set
+    @Volatile var monTxFrames = 0L; private set
 
     // 统计
     @Volatile var txPackets = 0L; private set
@@ -170,12 +197,14 @@ class MmSession internal constructor(
     @Volatile private var probesAfterOk = 0
     @Volatile private var udpFallbackLogged = false
     @Volatile private var oversizeLogged = false
+    @Volatile private var plainLogged = false
 
     internal fun start(clientUdp: DatagramSocket?, serverUdpAddr: SocketAddress?) {
         sock.soTimeout = 1000
         if (isClient && !tcpOnly && clientUdp != null) { udp = clientUdp; udpPeer = serverUdpAddr; Thread({ clientUdpLoop(clientUdp) }, "mml-udp").apply { isDaemon = true }.start() }
         writer = Thread({ writeLoop() }, "mml-wr").apply { isDaemon = true; start() }
-        sendCtrl(cfg.capsFor(intent).encode())
+        sendCtrl(myCaps(intent).encode())
+        if (cfg.plainInTunnel) log(if (tunnel.isNotEmpty()) "连接在隧道里（$tunnel），本端允许音频不加密（等对方也允许）" else "连接不在 VPN 隧道里：不允许不加密，音频照常加密")
         Thread({ readLoop() }, "mml-rd").apply { isDaemon = true }.start()
         Thread({ tick() }, "mml-tick").apply { isDaemon = true }.start()
     }
@@ -217,12 +246,19 @@ class MmSession internal constructor(
     fun updateIntent(newIntent: Int) {
         if (closed || newIntent == intent) return
         intent = newIntent
-        runCatching { sendCtrl(cfg.capsFor(newIntent).encode()) }
+        runCatching { sendCtrl(myCaps(newIntent).encode()) }
         log("本端意图改为：${intentText(newIntent)}")
     }
 
     /** 推理节点（第 5 轮）：给请求方发状态。对方是旧版时它会忽略这条消息 */
     fun sendVc(st: MmVcStat) { if (!closed) runCatching { sendCtrl(st.encode()) } }
+    /** 推理节点延迟打点 / 回应（第 6 轮） */
+    fun sendVcMark(m: MmVcMark) { if (!closed) runCatching { sendCtrl(m.encode()) } }
+    /** 请求方声纹门限参数（第 6 轮） */
+    fun sendVcVp(v: MmVcVp) { if (!closed) runCatching { sendCtrl(v.encode()) } }
+
+    /** 本端 CAPS：意图 + 编码能力 + 额外能力 + 允许不加密时 CAP_PLAIN */
+    private fun myCaps(i: Int): MmCaps = cfg.capsFor(i).let { if (plainAllowed) it.copy(flags = it.flags or MmLink.CAP_PLAIN) else it }
 
     /** 改发送编码（例：上层要固定 PCM / Opus）；对方不支持 Opus 时只能 PCM。返回实际生效的编码 */
     fun setTxCodec(codec: Int): Int {
@@ -238,6 +274,7 @@ class MmSession internal constructor(
                 lastRxMs = nowMs()
                 when (t) {
                     MmLink.T_SEALED -> onCtrl(MmWire.open(keys.rxCtrl, body, ctrlReplay))
+                    MmLink.T_PLAIN_AUDIO -> if (plainAllowed) { val i = BIn(body); i.u8(); rxViaUdp = false; onAudio(MmWire.tcpAudioDecode(i)) } else rxRejected++
                     MmLink.T_ERROR -> { val i = BIn(body); val c = i.u8(); throw MmLinkException(c, "对方报错：${runCatching { i.str8() }.getOrDefault("")}") }
                     else -> throw MmLinkException(MmLink.E_PROTOCOL, "握手后收到未知帧 $t")
                 }
@@ -249,8 +286,10 @@ class MmSession internal constructor(
         val i = BIn(m)
         when (i.u8()) {
             MmLink.M_CAPS -> {
-                val c = MmCaps.decode(i); peerCaps = c
-                txCodec = MmCaps.pickCodec(cfg.capsFor(intent), c, cfg.followPeerCodec)
+                val c = MmCaps.decode(i); val wasPlain = plain; peerCaps = c
+                txCodec = MmCaps.pickCodec(myCaps(intent), c, cfg.followPeerCodec)
+                if (plain != wasPlain || (plainAllowed && peerCaps != null && !plain && !plainLogged)) { plainLogged = true
+                    log(if (plain) "双方都允许不加密：音频改走明文（隧道 $tunnel；握手与控制消息仍加密）" else "对方不允许不加密（或旧版），音频照常加密") }
                 log("对端能力：${intentText(c.flags)} 偏好=${if (c.preferCodec == MmLink.CODEC_OPUS) "Opus" else "PCM"}${if (c.prefRx) "（接收偏好）" else "（旧版）"}；" +
                     "本端发送编码=${if (txCodec == MmLink.CODEC_OPUS) "Opus" else "PCM"}${if (cfg.followPeerCodec && c.prefRx) "（跟随接收方）" else ""}")
                 listener.onCaps(this, c)
@@ -261,6 +300,8 @@ class MmSession internal constructor(
             MmLink.M_BYE -> close("对方已断开：${runCatching { i.str8() }.getOrDefault("")}", sendBye = false)
             MmLink.M_AUDIO -> { rxViaUdp = false; onAudio(MmWire.tcpAudioDecode(i)) }
             MmLink.M_VC -> { val v = MmVcStat.decode(i); peerVc = v; peerVcMs = nowMs(); listener.onVc(this, v) }
+            MmLink.M_VC_MARK -> listener.onVcMark(this, MmVcMark.decode(i))
+            MmLink.M_VC_VP -> listener.onVcVp(this, MmVcVp.decode(i))
             MmLink.M_UDP_OK -> { if (!isClient && udpPeer != null && !udpTx) { udpTx = true; probesAfterOk = 0; lastProbeRxMs = nowMs(); log("UDP 双向已通，音频改走 UDP") } }
             else -> {}  // 未知消息忽略（向前兼容）
         }
@@ -341,8 +382,9 @@ class MmSession internal constructor(
         if (h.second != connId) { rxRejected++; return }
         val pn = h.third.toLong() and 0xffffffffL
         when (h.first) {
-            MmLink.U_AUDIO -> {
-                val a = MmWire.udpOpenAudio(keys.rxAudio, d, len) ?: run { rxRejected++; return }
+            MmLink.U_AUDIO, MmLink.U_AUDIO_PLAIN -> {
+                val a = (if (h.first == MmLink.U_AUDIO_PLAIN) { if (!plainAllowed) { rxRejected++; return }; MmWire.udpOpenAudioPlain(d, len) }
+                         else MmWire.udpOpenAudio(keys.rxAudio, d, len)) ?: run { rxRejected++; return }
                 if (!udpReplay.accept(pn)) { rxRejected++; return }
                 if (!isClient) udpPeer = from
                 lastRxMs = nowMs(); rxViaUdp = true
@@ -376,19 +418,85 @@ class MmSession internal constructor(
         synchronized(rxLock) {
             if (closed) return
             if (a.samples != MmLink.FRAME || (a.codec != MmLink.CODEC_PCM16 && a.codec != MmLink.CODEC_OPUS) || (a.codec == MmLink.CODEC_PCM16 && a.data.size != MmLink.FRAME * 2)) { rxRejected++; return }
+            if (a.flags and MmLink.AF_MON != 0) { onMonAudio(a); return }
             rxPackets++; rxBytes += a.data.size
             val t = nowMs(); lastAudioMs = t
             if (rxCodec != a.codec) { rxCodec = a.codec; if (a.codec == MmLink.CODEC_OPUS && opusDec == null) opusDec = MmOpusDecoder() }
             jitter.observe(t, (a.ts.toLong() and 0xffffffffL) / (MmLink.SR / 1000), 10)
             reorder.push(a.seq, a, ::deliver) { lost, next ->
-                if (next.codec == MmLink.CODEC_OPUS) opusDec?.conceal(lost, next.data)?.forEach { listener.onPcm(this, it) }
+                if (next.codec == MmLink.CODEC_OPUS) opusDec?.conceal(lost, next.data)?.forEach { rxPos += MmLink.FRAME; listener.onPcm(this, it) }
             }
         }
     }
 
     private fun deliver(a: MmAudio) {
         val pcm = if (a.codec == MmLink.CODEC_OPUS) runCatching { opusDec!!.decode(a.data) }.getOrElse { rxRejected++; return } else MmWire.bytesToPcm(a.data)
+        rxPos = a.ts + MmLink.FRAME
         if (pcm.isNotEmpty()) listener.onPcm(this, pcm)
+    }
+
+    // ------------------------------------------------------------------ 监听流（第 6 轮，耳返）
+
+    private val monReorder = SeqReorder<MmAudio>()
+    @Volatile private var monDec: MmOpusDecoder? = null
+    private var monEnc: MmOpusEncoder? = null
+    private var monSeq = 0
+    private val monLock = Any()
+    /** 本端发出的帧：ts → 发出时刻（环形，约 5 s），算监听流往返 */
+    private val txTimes = LongArray(512)
+    private val txTsAt = IntArray(512) { -1 }
+
+    private fun onMonAudio(a: MmAudio) {
+        monReorder.push(a.seq, a, { m ->
+            val pcm = if (m.codec == MmLink.CODEC_OPUS) runCatching { (monDec ?: MmOpusDecoder().also { monDec = it }).decode(m.data) }.getOrNull() else MmWire.bytesToPcm(m.data)
+            if (pcm != null && pcm.isNotEmpty()) {
+                val slot = (m.ts / MmLink.FRAME and 0x7fffffff) % txTimes.size
+                if (txTsAt[slot] == m.ts) monLatencyMs = (nowMs() - txTimes[slot]).toInt()
+                monFrames++
+                listener.onMonitor(this, pcm, m.ts)
+            }
+        }) { _, _ -> }
+    }
+
+    /** 对方请求了监听流（CAP_MON_REQ）：本端愿意且声明了 CAP_MON 时才回传 */
+    val peerWantsMonitor get() = peerCaps?.let { it.flags and MmLink.CAP_MON_REQ != 0 } == true && cfg.extraCaps and MmLink.CAP_MON != 0
+
+    /**
+     * 回传一帧监听流（10 ms，48 kHz 单声道）：[originTs] = 这段声音在对方发送流里的位置（收到它时的 [rxPos] − 480）。
+     * 独立 seq、低码率 Opus（对方不支持 Opus 时 PCM），不受本端意图限制；对方没请求时什么都不做。
+     */
+    fun sendMonitor(pcm: ShortArray, originTs: Int) {
+        if (closed || !peerWantsMonitor || pcm.size != MmLink.FRAME) return
+        val a = synchronized(monLock) {
+            val opus = peerCaps?.opus == true
+            val data = if (opus) (monEnc ?: MmOpusEncoder(MmLink.MON_BITRATE).also { monEnc = it }).encode(pcm) else MmWire.pcmToBytes(pcm, 0, MmLink.FRAME)
+            MmAudio(monSeq, originTs, if (opus) MmLink.CODEC_OPUS else MmLink.CODEC_PCM16, MmLink.AF_MON, MmLink.FRAME, data).also { monSeq = if (monSeq == Int.MAX_VALUE) 0 else monSeq + 1 }
+        }
+        runCatching { sendAudio(a) }
+        monTxFrames++
+    }
+
+    /** 发一帧音频（UDP 已通走 UDP，否则 TCP；双方允许不加密时走明文） */
+    private fun sendAudio(a: MmAudio) {
+        val u = udp; val dst = udpPeer
+        val pl = plain
+        if (udpTx && u != null && dst != null) {
+            val d = synchronized(wLock) { if (pl) MmWire.udpAudioPlain(connId, udpPn++, a) else MmWire.udpAudio(keys.txAudio, connId, udpPn++, a) }
+            if (d.size <= MmLink.MAX_UDP_DATAGRAM) { u.send(DatagramPacket(d, d.size, dst)); txBytes += d.size; return }
+            if (!oversizeLogged) { oversizeLogged = true; log("音频数据报 ${d.size} 字节超过 ${MmLink.MAX_UDP_DATAGRAM}（隧道 MTU 保护），这类帧改走 TCP") }
+        }
+        if (pl) sendRaw(MmWire.tcpPlainAudio(a)) else sendCtrl(MmWire.tcpAudio(a), audio = true)
+        txBytes += a.data.size + 40
+    }
+
+    /** 明文 TCP 音频帧直接入发送队列（与 SEALED 帧同一队列、同一丢旧规则） */
+    private fun sendRaw(f: ByteArray) {
+        synchronized(qLock) {
+            if (closed) return
+            if (outAudioN >= TCP_AUDIO_Q) { val it = outQ.iterator(); while (it.hasNext()) { if (it.next().audio) { it.remove(); outAudioN--; tcpAudioDropped++; break } } }
+            outQ.addLast(OutFrame(f, true)); outAudioN++
+            qLock.notifyAll()
+        }
     }
 
     // ------------------------------------------------------------------ 发
@@ -415,17 +523,14 @@ class MmSession internal constructor(
         val data = if (codec == MmLink.CODEC_OPUS) (opusEnc ?: MmOpusEncoder(cfg.opusBitrate).also { opusEnc = it }).encode(f) else MmWire.pcmToBytes(f, 0, MmLink.FRAME)
         val a = MmAudio(seq, tsSamples, codec, 0, MmLink.FRAME, data)
         seq = if (seq == Int.MAX_VALUE) 0 else seq + 1
+        val pos = tsSamples
         tsSamples += MmLink.FRAME
         try {
-            val u = udp; val dst = udpPeer
-            if (udpTx && u != null && dst != null) {
-                val d = synchronized(wLock) { MmWire.udpAudio(keys.txAudio, connId, udpPn++, a) }
-                if (d.size <= MmLink.MAX_UDP_DATAGRAM) { u.send(DatagramPacket(d, d.size, dst)); txBytes += d.size }
-                else {
-                    if (!oversizeLogged) { oversizeLogged = true; log("音频数据报 ${d.size} 字节超过 ${MmLink.MAX_UDP_DATAGRAM}（隧道 MTU 保护），这类帧改走 TCP") }
-                    sendCtrl(MmWire.tcpAudio(a), audio = true); txBytes += data.size + 40
-                }
-            } else { sendCtrl(MmWire.tcpAudio(a), audio = true); txBytes += data.size + 40 }
+            val t = nowMs()
+            val slot = (pos / MmLink.FRAME and 0x7fffffff) % txTimes.size
+            txTimes[slot] = t; txTsAt[slot] = pos
+            sendAudio(a)
+            txHook?.let { h -> runCatching { h(pos, t) } }
             txPackets++; sendErrors = 0
         } catch (t: Throwable) {
             if (++sendErrors >= 50) close("连续发送失败：${t.message}")
@@ -454,6 +559,8 @@ class MmSession internal constructor(
         fun intentText(f: Int): String = (if (f and MmLink.CAP_SEND != 0) "发" else "") + (if (f and MmLink.CAP_RECV != 0) "收" else "") +
             (if (f and MmLink.CAP_VC_NODE != 0) "+为对方变声" else "") + (if (f and MmLink.CAP_VC_REQ != 0) "+请对方代为变声" else "")
         const val HEARTBEAT_MS = 5000L
+        /** 单测钩子：强制把所有新会话当成在这个隧道里（null = 按地址判断） */
+        @Volatile var testTunnel: String? = null
         /** TCP 发送队列里最多积压的音频帧（10 ms/帧）；更多时丢最旧的 */
         const val TCP_AUDIO_Q = 20
         /** 心跳超时：max(5 s, 8 × 最近 30 s 最大 RTT)；音频走 TCP（隧道 / UDP 不通）时至少 10 s；上限 20 s */

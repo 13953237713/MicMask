@@ -105,7 +105,7 @@ internal fun LazyListScope.linkPage(vm: MainViewModel, st: UiState) {
     item(key = "link_recv_t") { SmallTitle(tr("接收")) }
     item(key = "link_recv") { LinkRecvCard(st) }
     item(key = "link_adv") { LinkAdvanced() }
-    // 2.1.1-alpha.17：远程连接（Tailscale，实验）从设置挪到传音页（设置里只留跳转）
+    // 远程连接（Tailscale，实验）只在传音页（2.1.1-alpha.17 从设置挪来；第 6 轮删掉设置里的跳转）
     item(key = "link_ts") { LinkTailscaleSection() }
     item(key = "link_end") { Spacer(Modifier.height(24.dp)) }
 }
@@ -178,8 +178,10 @@ private fun DeviceRow(phone: Boolean, title: String, sub: String, tag: String?, 
 private fun latencyChips(ls: LinkState): List<String> = buildList {
     if (ls.txTransport.isNotEmpty()) add(ls.txTransport)
     if (ls.txCodec.isNotEmpty() && ls.txCodec != "?") add(ls.txCodec)
-    val lat = if (ls.txPeerLatency >= 0) ls.txPeerLatency else if (ls.txRtt >= 0) ls.txRtt / 2 + 10 else -1
-    add(if (lat >= 0) tr("延迟 {0} ms", lat) else tr("延迟 —"))
+    if (ls.txCrypto.isNotEmpty()) add(if (ls.txCrypto == tr("已加密")) tr("🔒 已加密") else tr("⚠ {0}", ls.txCrypto))
+    // 第 6 轮：有端到端实测（代为变声打点 / 监听流往返）时优先显示它
+    val lat = if (ls.e2eMs >= 0) ls.e2eMs else if (ls.txPeerLatency >= 0) ls.txPeerLatency else if (ls.txRtt >= 0) ls.txRtt / 2 + 10 else -1
+    add(if (lat >= 0) tr("端到端 {0} ms", lat) else tr("延迟 —"))
     if (ls.txPeerLoss >= 0f) add(tr("丢包 {0}%", "%.1f".format(ls.txPeerLoss * 100)))
     if (ls.txKbps > 0) add("${ls.txKbps} kbps")
 }
@@ -232,7 +234,10 @@ private fun LinkSendCard(st: UiState) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             // 状态
             when {
-                ls.txPhase == 2 -> StatusLine(if (ls.vcRemote && ls.vcPeerMissing) 3 else 2, tr("已连接 {0}", ls.txTarget), latencyChips(ls), if (ls.txSource.isNotEmpty()) tr("音源：{0}", ls.txSource) else "")
+                ls.txPhase == 2 -> StatusLine(if (ls.vcRemote && ls.vcPeerMissing) 3 else 2, tr("已连接 {0}", ls.txTarget), latencyChips(ls),
+                    listOfNotNull(if (ls.txSource.isNotEmpty()) tr("音源：{0}", ls.txSource) else null, ls.vcSegLine.ifEmpty { null },
+                        if (ls.monSrc.isNotEmpty()) tr("耳返：{0}{1}", ls.monSrc, if (ls.monMs >= 0) tr(" · {0} ms", ls.monMs) else "") else null,
+                        ls.tunnelHint.ifEmpty { null }).joinToString("\n"))
                 ls.txPhase == 1 || ls.txPhase == 3 -> StatusLine(1, ls.txStatus.ifEmpty { tr("正在连接…") })
                 ls.txError && ls.txStatus.isNotEmpty() -> StatusLine(3, ls.txStatus)
                 else -> StatusLine(0, if (ls.txStatus.isNotEmpty() && ls.txStatus != tr("已停止")) ls.txStatus else tr("未连接"),
@@ -424,10 +429,20 @@ private fun LinkRecvCard(st: UiState) {
                     ls.vcServing.isNotEmpty() -> tr("正在为「{0}」变声 · {1}", ls.vcServing, ls.vcNodeLine.ifEmpty { load })
                     else -> (if (ls.rxOn) tr("等待对方请求") else tr("请同时打开下面的「接收」")) + (if (ls.vcNodeLine.isNotEmpty()) " · " + ls.vcNodeLine else "") + (if (load.isNotEmpty()) " · $load" else "")
                 })
+            // 第 6 轮：推理前处理（沿用本机的降噪 / 静音门限 / 声纹门限）
+            if (ls.vcNode) {
+                WindowDropdownPreference(items = listOf(tr("跟随本机设置"), tr("开"), tr("关")), selectedIndex = ls.vcNodeDn, title = tr("对方原声降噪"),
+                    summary = tr("推理前先降噪（本机的输入降噪），避免把对方的环境噪声也变声"), onSelectedIndexChange = { LinkHub.setVcNodeCfg(dn = it) })
+                SwitchPreference(checked = ls.vcNodeGate, onCheckedChange = { LinkHub.setVcNodeCfg(gate = it) }, title = tr("对方静音时不推理"),
+                    summary = tr("沿用本机的静音门限：对方没说话的块直接回静音，省算力、底噪不会被唱出来"))
+                SwitchPreference(checked = ls.vcNodeVp, onCheckedChange = { LinkHub.setVcNodeCfg(vp = it) }, title = tr("用对方的声纹过滤旁人"),
+                    summary = tr("对方开了声纹门限时，它的声纹会发过来，本机推理前按它判断（需要本机已下载声纹模型）"))
+            }
         }
         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (ls.rxOn) {
                 if (ls.rxPeer != null) StatusLine(2, tr("已连接 {0}", ls.rxPeer!!), buildList {
+                    if (ls.rxCrypto.isNotEmpty()) add(if (ls.rxCrypto == tr("已加密")) tr("🔒 已加密") else tr("⚠ {0}", ls.rxCrypto))
                     add(if (ls.rxLatency >= 0) tr("延迟 {0} ms", ls.rxLatency) else tr("延迟 —"))
                     add(tr("丢包 {0}", ls.rxLost))
                     add(tr("缓冲 {0} ms", ls.rxBufMs))
@@ -481,21 +496,10 @@ private fun LinkRecvCard(st: UiState) {
 
 // ------------------------------------------------------------------ 远程连接（Tailscale，实验）
 
-/** 设置 › 远程连接 跳转：切到传音页、展开并滚到 Tailscale 区（[LINK_TS_INDEX] = 上面 linkPage 里 link_ts 的序号） */
-internal object LinkJump {
-    val tsReq = androidx.compose.runtime.mutableIntStateOf(0)
-    /** 已处理到的请求号：页面重新进入组合时不重复切页 / 滚动 */
-    var pagerDone = 0
-    var scrollDone = 0
-    const val LINK_TS_INDEX = 5
-}
-
 @Composable
 private fun LinkTailscaleSection() {
     val ts by LinkTailscale.state.collectAsStateWithLifecycle()
     var open by rememberSaveable { mutableStateOf(false) }
-    val req = LinkJump.tsReq.intValue
-    LaunchedEffect(req) { if (req > 0) open = true }
     val summary = MiuixTheme.colorScheme.onSurfaceVariantSummary
     Column {
         Row(Modifier.fillMaxWidth().clickable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
@@ -536,6 +540,29 @@ private fun LinkAdvanced() {
             if (ls.proto == LinkHub.PROTO_MM) WindowDropdownPreference(items = listOf(tr("Opus（省流量、抗丢包）"), tr("PCM（USB / 热点直连）")), selectedIndex = codec, title = tr("编码偏好"),
                 summary = if (busy) tr("收发进行中不能切换，先停止") else (if (codec == 0) tr("约 45 kbps，丢包时能补回") else tr("约 800 kbps，无压缩，丢包只能跳过")) + tr("。接收方的偏好优先：本机接收时对方按这里发，本机发送时跟随对方"),
                 enabled = !busy, onSelectedIndexChange = { codec = it; LinkHub.setCodecPref(it) })
+            if (ls.proto == LinkHub.PROTO_MM) {
+                var warnPlain by remember { mutableStateOf(false) }
+                SwitchPreference(checked = ls.plainOn, onCheckedChange = { if (it) warnPlain = true else LinkHub.setPlain(false) }, title = tr("隧道内不加密"),
+                    summary = tr("只对经 Tailscale / WireGuard / ZeroTier / EasyTier 等 VPN 隧道的连接生效（隧道本身已加密），省去音频加解密；局域网 / 公网直连始终加密。双方都打开才生效，下次连接起作用"))
+                if (warnPlain) WindowDialog(show = true, title = tr("隧道内不加密"), onDismissRequest = { warnPlain = false }) {
+                    Text(tr("打开后，经 VPN 隧道的连接里音频不再由 MicMask 加密，只靠隧道（如 Tailscale 的 WireGuard）保护；配对码认证和控制消息仍加密。\n\n局域网、热点、公网直连不经隧道，仍会加密——这一点无法关闭。确定打开？"), fontSize = 14.sp)
+                    Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TextButton(tr("取消"), onClick = { warnPlain = false }, modifier = Modifier.weight(1f))
+                        TextButton(tr("打开"), onClick = { warnPlain = false; LinkHub.setPlain(true) }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+                    }
+                }
+                WindowDropdownPreference(items = listOf(tr("关"), tr("自动（远端回传优先，没有时听原声）"), tr("只听远端回传")), selectedIndex = ls.monMode, title = tr("传音耳返"),
+                    summary = tr("远程时本机没有变声结果：代为变声时放对方传回的变声声音；普通发送时请对方回传它收到的声音（低码率）；都没有时可放本地原声（会标明是原声）。请戴耳机") +
+                        if (ls.monSrc.isNotEmpty()) "\n" + tr("当前：{0}{1}", ls.monSrc, if (ls.monMs >= 0) tr(" · 延迟 {0} ms", ls.monMs) else "") else "",
+                    onSelectedIndexChange = { LinkHub.setMonMode(it) })
+            }
+            val ctxA = LocalContext.current
+            SwitchPreference(checked = ls.overlay, onCheckedChange = { on ->
+                if (on && !android.provider.Settings.canDrawOverlays(ctxA)) {
+                    toast(ctxA, tr("请允许 MicMask 显示在其他应用上层，然后再打开"))
+                    runCatching { ctxA.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:" + ctxA.packageName)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                } else { LinkHub.setOverlay(on); com.taocrypt.micmask.link.LinkOverlayService.sync(ctxA) }
+            }, title = tr("性能悬浮窗"), summary = tr("屏幕顶部一个小胶囊：端到端延迟、抖动 / 缓冲、丢包、码率、对方推理耗时、CPU。不挡触摸，可左右拖动"))
             ArrowPreference(title = tr("使用说明"), summary = tr("电脑端、USB、跨网络（EasyTier / Tailscale）"), onClick = { help = true })
         }
     }

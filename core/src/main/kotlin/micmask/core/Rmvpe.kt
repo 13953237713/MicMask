@@ -75,7 +75,7 @@ object Rmvpe {
      *
      * @param pitchShift 半音数（f0_up_key），在转换前作用
      */
-    fun f0ToPitch(f0: FloatArray, pitchShift: Int = 0): Pair<LongArray, FloatArray> {
+    fun f0ToPitch(f0: FloatArray, pitchShift: Float = 0f): Pair<LongArray, FloatArray> {
         // 逐位对齐 numpy 的 float32 计算（RVC / voice-changer 的 f0 是 float32 数组）：
         // f*2^(k/12)、1+f/700、log、1127*… 都是 float32；减 lo 那步 numpy 升到 float64 再存回 float32。
         // jfk 1000 万帧随机测试与 numpy 2.5 结果不一致 1 帧（原 double 版约 7.5e-6）

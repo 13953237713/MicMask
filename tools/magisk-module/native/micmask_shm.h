@@ -59,7 +59,9 @@ static_assert(sizeof(MmPcm) == 128 + MM_CAPACITY * 2, "pcm size");  // 192128，
 // 阶段（stage）
 enum : uint32_t { MM_STAGE_NONE = 0, MM_STAGE_BOUND = 1, MM_STAGE_INSTALLING = 2, MM_STAGE_HOOKED = 3, MM_STAGE_FAILED = 4 };
 // hookMask 位
-enum : uint32_t { MM_HOOK_RECORD_META = 1, MM_HOOK_RECORD_READ = 2, MM_HOOK_AAUDIO_READ = 4, MM_HOOK_AAUDIO_CB = 8, MM_HOOK_OPENSL = 16 };
+enum : uint32_t { MM_HOOK_RECORD_META = 1, MM_HOOK_RECORD_READ = 2, MM_HOOK_AAUDIO_READ = 4, MM_HOOK_AAUDIO_CB = 8, MM_HOOK_OPENSL = 16,
+                  // 第 6 轮：应用请求了 AAudio 独占（EXCLUSIVE）/ 低延迟（可能走 MMAP）；以及因 AAudio 挂钩不全而把它降级成共享 / 普通（兜底）
+                  MM_HOOK_AAUDIO_EXCL_SEEN = 32, MM_HOOK_AAUDIO_FORCED_SHARED = 64 };
 
 struct alignas(64) MmSlot {
     std::atomic<int32_t> pid;             // 0 = 空闲
@@ -74,7 +76,9 @@ struct alignas(64) MmSlot {
     std::atomic<uint64_t> underrun;       // 欠载（补舒适噪声）的帧数（48 kHz 计）
     std::atomic<uint64_t> skipped;        // 前跳丢掉的帧数（48 kHz 计）
     std::atomic<uint64_t> passthru;       // 放行真麦的次数（心跳过期 / 关）
-    char pkg[56];
+    std::atomic<uint64_t> smoothed;       // 第 6 轮：平滑拼接次数（切换 / 前跳交叉淡化）。由原 pkg[56] 的后 8 字节改来，
+                                          // 布局与大小不变（包名本来就以 NUL 结尾、最长 47 字符），新旧版本互读不出错
+    char pkg[48];
 };
 static_assert(sizeof(MmSlot) == 128, "slot size");
 

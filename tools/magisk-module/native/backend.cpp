@@ -2,6 +2,11 @@
 // Zygisk 后端（只在白名单应用进程里加载）：hook 录音读取，把共享通道里的变声音频填进去。
 //   必做：AudioRecord::read（Java AudioRecord 与多数原生录音都走这里），配合 JNI native_start / native_release 取格式
 //   尽力：AAudio（AAudioStream_read 与数据回调）、OpenSL ES（见 opensl.cpp）
+// AAudio 独占（EXCLUSIVE）/ 低延迟（可能走 MMAP）（第 6 轮核对）：MMAP 录音的数据不经 AudioRecord::read，但应用拿数据仍然只有两条路——
+//   AAudioStream_read（阻塞读）和数据回调，这两个都是 libaaudio 的导出函数 / 构建器上设的回调，与底层是 MMAP 还是 legacy 无关，
+//   上面两个 hook 都覆盖（回调模式在 openStream 时把用户回调包一层：先填共享音频、再交给用户回调）。Oboe 经 dlsym 调用同一批函数，inline hook 同样生效。
+//   兜底：如果这两条路的 hook 没装全（某些 ROM 的 libaaudio 导出变了），在 AAudioStreamBuilder_setSharingMode / setPerformanceMode
+//   把独占降级成共享、低延迟降级成普通，让流走 legacy（AudioRecord）路径，由 AudioRecord::read 的 hook 接住；降级记 logcat（MicMaskZyg）与 hookMask。
 // 改写自 GlassMic（lm060719/glassmic-module，GPL-3.0）native/capture.cpp：数据源改为 /dev/micmask 共享通道（s16 单声道），
 // 统计写进本进程的 MmSlot。音频回调里不分配内存、不做 JNI / IPC、不加锁等待。
 #include "capture.h"
@@ -41,6 +46,34 @@ using Delete=aaudio_result_t(*)(AAudioStreamBuilder*);
 static Read originalRead=nullptr;
 static SetCallback originalSet=nullptr;
 static Open originalOpen=nullptr;static Close originalClose=nullptr;static Delete originalDelete=nullptr;
+using SetMode=void(*)(AAudioStreamBuilder*,int32_t);
+static SetMode originalSharing=nullptr,originalPerf=nullptr;
+// 回调模式能否接管：setDataCallback 与 openStream 两个 hook 都在才行
+static bool callbackCovered() {return originalSet&&originalOpen&&originalClose;}
+static bool aaudioCovered() {return originalRead&&callbackCovered();}
+static void setSharingMode(AAudioStreamBuilder* builder,aaudio_sharing_mode_t mode) {
+    if(mode==AAUDIO_SHARING_MODE_EXCLUSIVE){
+        if(mappedStats)mappedStats->hookMask.fetch_or(MM_HOOK_AAUDIO_EXCL_SEEN);
+        if(!aaudioCovered()){
+            // read / 回调 hook 不全：独占 MMAP 流可能漏接，降级为共享（legacy 路径由 AudioRecord::read 接住）
+            __android_log_print(ANDROID_LOG_WARN,"MicMaskZyg","AAudio EXCLUSIVE -> SHARED (read=%d cb=%d)",originalRead!=nullptr,callbackCovered());
+            if(mappedStats)mappedStats->hookMask.fetch_or(MM_HOOK_AAUDIO_FORCED_SHARED);
+            mode=AAUDIO_SHARING_MODE_SHARED;
+        }
+    }
+    originalSharing(builder,mode);
+}
+static void setPerformanceMode(AAudioStreamBuilder* builder,aaudio_performance_mode_t mode) {
+    if(mode==AAUDIO_PERFORMANCE_MODE_LOW_LATENCY){
+        if(mappedStats)mappedStats->hookMask.fetch_or(MM_HOOK_AAUDIO_EXCL_SEEN);
+        if(!aaudioCovered()){
+            __android_log_print(ANDROID_LOG_WARN,"MicMaskZyg","AAudio LOW_LATENCY -> NONE (read=%d cb=%d)",originalRead!=nullptr,callbackCovered());
+            if(mappedStats)mappedStats->hookMask.fetch_or(MM_HOOK_AAUDIO_FORCED_SHARED);
+            mode=AAUDIO_PERFORMANCE_MODE_NONE;
+        }
+    }
+    originalPerf(builder,mode);
+}
 struct Callback {AAudioStream_dataCallback function=nullptr;void* user=nullptr;AAudioStream* stream=nullptr;};
 struct Template {AAudioStreamBuilder* builder=nullptr;AAudioStream_dataCallback function=nullptr;void* user=nullptr;};
 static std::array<Callback,128> callbacks;
@@ -182,10 +215,15 @@ void installAudioHooks() {
     }
     uint32_t mask=0;
     if(shadowhook_hook_sym_name("libaaudio.so","AAudioStream_read",reinterpret_cast<void*>(read),reinterpret_cast<void**>(&originalRead)))mask|=MM_HOOK_AAUDIO_READ;
-    if(shadowhook_hook_sym_name("libaaudio.so","AAudioStreamBuilder_setDataCallback",reinterpret_cast<void*>(setCallback),reinterpret_cast<void**>(&originalSet)))mask|=MM_HOOK_AAUDIO_CB;
+    shadowhook_hook_sym_name("libaaudio.so","AAudioStreamBuilder_setDataCallback",reinterpret_cast<void*>(setCallback),reinterpret_cast<void**>(&originalSet));
     shadowhook_hook_sym_name("libaaudio.so","AAudioStreamBuilder_openStream",reinterpret_cast<void*>(openStream),reinterpret_cast<void**>(&originalOpen));
     shadowhook_hook_sym_name("libaaudio.so","AAudioStream_close",reinterpret_cast<void*>(closeStream),reinterpret_cast<void**>(&originalClose));
     shadowhook_hook_sym_name("libaaudio.so","AAudioStreamBuilder_delete",reinterpret_cast<void*>(deleteBuilder),reinterpret_cast<void**>(&originalDelete));
+    // 第 6 轮：回调模式要 setDataCallback + openStream + close 都挂上才算能接管（以前只看 setDataCallback）
+    if(callbackCovered())mask|=MM_HOOK_AAUDIO_CB;
+    // 独占 / 低延迟兜底：hook 不全时降级（hook 都在时原样放行，MMAP 流照样被 read / 回调 hook 接住）
+    shadowhook_hook_sym_name("libaaudio.so","AAudioStreamBuilder_setSharingMode",reinterpret_cast<void*>(setSharingMode),reinterpret_cast<void**>(&originalSharing));
+    shadowhook_hook_sym_name("libaaudio.so","AAudioStreamBuilder_setPerformanceMode",reinterpret_cast<void*>(setPerformanceMode),reinterpret_cast<void**>(&originalPerf));
     if(originalStart&&shadowhook_hook_sym_name("libaudioclient.so","_ZN7android11AudioRecord4readEPvmb",reinterpret_cast<void*>(recordRead),reinterpret_cast<void**>(&originalRecordRead)))mask|=MM_HOOK_RECORD_READ;
     if(mappedStats)mappedStats->hookMask.fetch_or(mask);
     installOpenSl();

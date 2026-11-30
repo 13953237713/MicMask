@@ -128,7 +128,7 @@ JNIEXPORT void JNICALL Java_com_taocrypt_micmask_inject_ShmSink_nBeat(JNIEnv*, j
   if (p && g_open.load(std::memory_order_acquire)) p->heartbeatNs.store(mm::mmNowNs(), std::memory_order_release);
 }
 
-// 消费者槽快照，每行一个进程：pkg|pid|uid|hookMask|stage|error|lastReadAgoMs|reads|underrunMs|skippedMs|passthru|rate|ch|alive
+// 消费者槽快照，每行一个进程：pkg|pid|uid|hookMask|stage|error|lastReadAgoMs|reads|underrunMs|skippedMs|passthru|rate|ch|alive|smoothed
 JNIEXPORT jstring JNICALL Java_com_taocrypt_micmask_inject_ShmSink_nStats(JNIEnv* env, jclass) {
   std::lock_guard<std::mutex> lk(g_lock);
   std::string out;
@@ -152,11 +152,11 @@ JNIEXPORT jstring JNICALL Java_com_taocrypt_micmask_inject_ShmSink_nStats(JNIEnv
     uint32_t rc = sl.rate.load(std::memory_order_relaxed);
     bool alive = !(kill(pid, 0) != 0 && errno == ESRCH);
     char line[400];
-    snprintf(line, sizeof(line), "%s|%d|%u|%u|%u|%u|%lld|%llu|%llu|%llu|%llu|%u|%u|%d\n", pkg, pid,
+    snprintf(line, sizeof(line), "%s|%d|%u|%u|%u|%u|%lld|%llu|%llu|%llu|%llu|%u|%u|%d|%llu\n", pkg, pid,
              sl.uid.load(), sl.hookMask.load(), sl.stage.load(), sl.error.load(), ago,
              (unsigned long long)sl.reads.load(), (unsigned long long)(sl.underrun.load() / 48),
              (unsigned long long)(sl.skipped.load() / 48), (unsigned long long)sl.passthru.load(),
-             rc & 0xffffffu, rc >> 24, alive ? 1 : 0);
+             rc & 0xffffffu, rc >> 24, alive ? 1 : 0, (unsigned long long)sl.smoothed.load());
     out += line;
   }
   return env->NewStringUTF(out.c_str());

@@ -18,7 +18,7 @@ data class UserPreset(val name: String, val mode: Int, val semis: Float, val fx:
             val n = com.taocrypt.micmask.inject.FxChain.neutral()
             // 旧版本参数少：缺的补中性值；多的丢弃
             val fx = n.indices.map { i -> if (i < a.length()) a.getDouble(i).toFloat() else n[i] }
-            return UserPreset(o.getString("name").take(24), o.optInt("mode", 2).coerceIn(1, 2), o.optDouble("semis", 0.0).toFloat().coerceIn(-12f, 12f), fx)
+            return UserPreset(o.getString("name").take(24), o.optInt("mode", 2).coerceIn(1, 2), o.optDouble("semis", 0.0).toFloat().coerceIn(-24f, 24f), fx)
         }
         fun fromShareCode(text: String): UserPreset? = runCatching {
             val i = text.indexOf(PREFIX); if (i < 0) return null

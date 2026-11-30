@@ -153,7 +153,7 @@ fun main(args: Array<String>) {
 
     val cfg = RvcConfig(
         outSampleRate = 40000,
-        pitchShift = 0,
+        pitchShift = 0f,
         indexRate = indexRate,
         protect = 0.33f,
         sid = 0,

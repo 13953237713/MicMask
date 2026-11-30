@@ -31,6 +31,8 @@ object MmLink {
     const val T_PAKE = 0x02
     const val T_CONFIRM = 0x03
     const val T_SEALED = 0x10
+    /** 不加密模式（第 6 轮）：TCP 上的明文音频 = 内层 M_AUDIO 原样（不进 SEALED、不占控制计数）。只在双方都声明 [CAP_PLAIN] 时出现 */
+    const val T_PLAIN_AUDIO = 0x11
     const val T_ERROR = 0x7F
 
     // 内层消息类型
@@ -42,6 +44,8 @@ object MmLink {
     const val M_AUDIO = 0x25         // 音频走 TCP（USB/adb reverse 或 UDP 不通时）
     const val M_UDP_OK = 0x26
     const val M_VC = 0x27            // 推理节点状态（第 5 轮）：u8 状态 | u16 CPU% | u16 温度×10+1000 | u16 推理耗时 ms | u16 节点侧缓冲 ms | str8 音色
+    const val M_VC_MARK = 0x28       // 推理节点延迟打点（第 6 轮）：见 [MmVcMark]
+    const val M_VC_VP = 0x29         // 请求方的声纹门限参数（第 6 轮）：见 [MmVcVp]
 
     // 错误码
     const val E_VERSION = 1
@@ -74,12 +78,28 @@ object MmLink {
      * 旧版忽略不认识的能力位与消息类型（v1 起就是），所以线格式与互通性不变。
      */
     const val CAP_VC_REQ = 64
+    /**
+     * 不加密（第 6 轮）：本端允许本条会话的音频走明文（用户开了「隧道内不加密」且这条连接确实经 VPN / tailnet 隧道）。
+     * 双方都声明时音频改用 [U_AUDIO_PLAIN] / [T_PLAIN_AUDIO]；握手（配对码认证）与控制消息仍加密。任一方没声明 → 照旧加密。
+     */
+    const val CAP_PLAIN = 128
+    /** 请对方回传监听流（第 6 轮，耳返）：本端在发音频、本机没有变声结果可听，请接收方把它实际收到 / 处理后的声音低码率回传 */
+    const val CAP_MON_REQ = 256
+    /** 本端支持回传监听流（收到对方 [CAP_MON_REQ] 时按 [AF_MON] 帧回传） */
+    const val CAP_MON = 512
+
+    /** 音频帧 flags：监听流（独立 seq，ts = 原始发送端的样本位置），不进注入 / 外放，只给发送方当耳返 */
+    const val AF_MON = 1
+    /** 监听流 Opus 码率（低码率，只给自己听） */
+    const val MON_BITRATE = 24000
 
     // UDP
     val UDP_MAGIC = byteArrayOf('M'.code.toByte(), 'A'.code.toByte())
     const val U_AUDIO = 1
     const val U_PROBE = 2
     const val U_PROBE_ACK = 3
+    /** 明文音频数据报（第 6 轮，仅双方都声明 CAP_PLAIN 时）：头同 U_AUDIO，内容 = 编码后的音频原样，无 GCM tag */
+    const val U_AUDIO_PLAIN = 4
     const val UDP_HDR = 12
     const val UDP_AUDIO_HDR = 24
     const val TAG = 16
@@ -199,6 +219,38 @@ data class MmVcStat(val state: Int, val cpuPct: Int, val tempDeci: Int, val infe
     }
 }
 
+/**
+ * 推理节点延迟打点（第 6 轮，[MmLink.M_VC_MARK]）。请求方约每 200 ms 发一个 [kind] = 0：[pos] 是那一刻刚发出的音频帧的样本位置（发送端 ts），
+ * [t1] 是请求方发出时刻（本机毫秒）。节点在这段原声回传出去后回一个 [kind] = 1，带上节点时钟下的各时刻：
+ * [t2] 收到打点消息、[tRecv] 这段原声到达、[tInfer0]/[tInfer1] 所在推理块开始 / 结束、[tSend] 变声结果回传出去、[t3] 发出回应；
+ * [outPos] = 它在节点回传流里的样本位置（节点发送端 ts），请求方据此查到「收到」的时刻。[flags]：1 = 静音块（门限判静音没推理），2 = 节点没对上块。
+ * 时钟差 θ = ((t2 − t1) + (t3 − t4)) / 2（NTP 式，t4 = 请求方收到回应），取最近 30 s 往返最短的一次。
+ */
+data class MmVcMark(val kind: Int, val id: Int, val t1: Long, val pos: Int,
+                    val t2: Long = 0, val tRecv: Long = 0, val tInfer0: Long = 0, val tInfer1: Long = 0, val tSend: Long = 0, val t3: Long = 0,
+                    val outPos: Int = 0, val flags: Int = 0) {
+    fun encode(): ByteArray {
+        val o = BOut().u8(MmLink.M_VC_MARK).u8(kind).u32(id).u64(t1).u32(pos)
+        if (kind == 1) o.u64(t2).u64(tRecv).u64(tInfer0).u64(tInfer1).u64(tSend).u64(t3).u32(outPos).u8(flags)
+        return o.toBytes()
+    }
+    companion object {
+        const val F_GATED = 1; const val F_NOBLOCK = 2
+        fun decode(i: BIn): MmVcMark {
+            val k = i.u8(); val id = i.u32(); val t1 = i.u64(); val pos = i.u32()
+            return if (k == 1) MmVcMark(k, id, t1, pos, i.u64(), i.u64(), i.u64(), i.u64(), i.u64(), i.u64(), i.u32(), i.u8()) else MmVcMark(k, id, t1, pos)
+        }
+    }
+}
+
+/** 请求方声纹门限（第 6 轮，[MmLink.M_VC_VP]，请求方 → 节点）：[on] 关时节点不用声纹；[emb] 为 L2 归一化的 CAM++ 嵌入 */
+class MmVcVp(val on: Boolean, val thr: Float, val emb: FloatArray) {
+    fun encode(): ByteArray { val o = BOut().u8(MmLink.M_VC_VP).u8(if (on) 1 else 0).f32(thr).u16(emb.size); for (v in emb) o.f32(v); return o.toBytes() }
+    companion object {
+        fun decode(i: BIn): MmVcVp { val on = i.u8() != 0; val thr = i.f32(); val n = i.u16(); return MmVcVp(on, thr, FloatArray(n) { i.f32() }) }
+    }
+}
+
 /** 一帧音频（解密后） */
 class MmAudio(val seq: Int, val ts: Int, val codec: Int, val flags: Int, val samples: Int, val data: ByteArray)
 
@@ -251,12 +303,28 @@ object MmWire {
         return h + box.seal(pn.toLong() and 0xffffffffL, h, 0, h.size, body, 0, body.size)
     }
 
-    /** 只解明文头：返回 (类型, connId, pn)；不是本协议返回 null */
+    /** 只解明文头：返回 (类型, connId, pn)；不是本协议返回 null（明文音频没有 GCM tag，最短 = 音频头） */
     fun udpPeek(d: ByteArray, len: Int): Triple<Int, Int, Int>? {
-        if (len < MmLink.UDP_HDR + MmLink.TAG || d[0] != MmLink.UDP_MAGIC[0] || d[1] != MmLink.UDP_MAGIC[1] || d[2].toInt() != MmLink.VERSION) return null
+        if (len < MmLink.UDP_HDR || d[0] != MmLink.UDP_MAGIC[0] || d[1] != MmLink.UDP_MAGIC[1] || d[2].toInt() != MmLink.VERSION) return null
+        val t = d[3].toInt() and 0xff
+        if (len < (if (t == MmLink.U_AUDIO_PLAIN) MmLink.UDP_AUDIO_HDR else MmLink.UDP_HDR + MmLink.TAG)) return null
         val i = BIn(d, 3, len)
         return Triple(i.u8(), i.u32(), i.u32())
     }
+
+    /** 明文音频数据报（第 6 轮，CAP_PLAIN 协商后）：头同 [udpAudio]，内容不加密 */
+    fun udpAudioPlain(connId: Int, pn: Int, a: MmAudio): ByteArray =
+        udpHdr(MmLink.U_AUDIO_PLAIN, connId, pn).u32(a.seq).u32(a.ts).u8(a.codec).u8(a.flags).u16(a.samples).raw(a.data).toBytes()
+
+    fun udpOpenAudioPlain(d: ByteArray, len: Int): MmAudio? {
+        if (len < MmLink.UDP_AUDIO_HDR) return null
+        val i = BIn(d, MmLink.UDP_HDR, len)
+        val seq = i.u32(); val ts = i.u32(); val codec = i.u8(); val fl = i.u8(); val ns = i.u16()
+        return MmAudio(seq, ts, codec, fl, ns, d.copyOfRange(MmLink.UDP_AUDIO_HDR, len))
+    }
+
+    /** TCP 明文音频帧：外层类型 [MmLink.T_PLAIN_AUDIO]，内容 = [tcpAudio] */
+    fun tcpPlainAudio(a: MmAudio): ByteArray = frame(MmLink.T_PLAIN_AUDIO, tcpAudio(a))
 
     /** 解密音频数据报；认证失败返回 null（不检查重放，调用方用 pn 查 ReplayWindow） */
     fun udpOpenAudio(box: GcmBox, d: ByteArray, len: Int): MmAudio? {
@@ -325,6 +393,23 @@ object MmNet {
         val p = ip.split('.'); if (p.size != 4 || p[0] != "100") return false
         val b = p[1].toIntOrNull() ?: return false
         return b in 64..127
+    }
+
+    /** fd7a:115c:a1e0::/48（Tailscale IPv6） */
+    fun isTailnet6(ip: String) = ip.lowercase().startsWith("fd7a:115c:a1e0:")
+
+    /**
+     * 这条连接是否在 VPN 隧道里（第 6 轮，「隧道内不加密」的前提）：返回隧道名（Tailscale / ZeroTier / EasyTier / VPN），不是隧道返回空串。
+     * 依据：对端地址在 tailnet（100.64.0.0/10、fd7a:115c:a1e0::/48）；或本端用来连它的本机地址在 VPN 类网卡上（tun / wg / tailscale / zt …）；
+     * 或对端是回环且 Tailscale 插件在用（插件 userspace 模式经 127.0.0.1 代理）。局域网 / 公网直连一律不算。
+     */
+    fun tunnelOf(peer: java.net.InetAddress?, local: java.net.InetAddress?, addrs: List<LocalAddr>? = null, tsPlugin: Boolean = TsBridge.current.enabled): String {
+        val pip = peer?.hostAddress?.substringBefore('%') ?: return ""
+        if (isCgnat(pip) || isTailnet6(pip)) return "Tailscale"
+        if (peer.isLoopbackAddress) return if (tsPlugin) "Tailscale" else ""
+        val lip = local?.hostAddress?.substringBefore('%') ?: return ""
+        val l = (addrs ?: localAddrs()).firstOrNull { it.ip.equals(lip, ignoreCase = true) } ?: return ""
+        return if (l.kind == "vpn") l.vpn.ifEmpty { "VPN" } else ""
     }
 
     private fun kindRank(k: String) = when (k) { "wifi" -> 0; "hotspot" -> 1; "usb" -> 2; "ethernet" -> 3; "vpn" -> 4; "other" -> 5; else -> 6 }
@@ -781,5 +866,147 @@ class MmPlayout(@Volatile var targetMs: Int = 80, private val hardMs: Int = 500,
             } else 0
         }
         if (plcN > 0) plcFrames++
+    }
+}
+
+
+/** 简单分位数（日志汇总用） */
+internal fun mmPct(a: List<Int>, p: Double): Int = if (a.isEmpty()) -1 else a.sorted()[((a.size - 1) * p).toInt()]
+
+/**
+ * 推理节点端到端延迟（第 6 轮，请求方一侧，纯逻辑，线程安全）。
+ * 发送线程每发一帧调 [onSend]（到点返回要发的打点）；收到节点回传的音频时调 [onRx]（回传流的样本位置 + 时刻）；
+ * 收到节点回应调 [onReply]。回应和对应音频谁先到都行：两边都齐了才出一个样本。
+ */
+class MmVcTiming(private val intervalMs: Long = 200, private val windowMs: Long = 10_000) {
+    /** 一个块的各段耗时（毫秒）：上行、凑块等待、推理、节点回传缓冲、下行、合计（请求方发出 → 请求方收到） */
+    data class Sample(val up: Int, val wait: Int, val infer: Int, val outBuf: Int, val down: Int, val total: Int, val gated: Boolean, val atMs: Long)
+    private var nextId = 1
+    private var lastMarkMs = 0L
+    private val sent = HashMap<Int, Long>()                       // id → t1
+    private val waiting = ArrayList<Pair<MmVcMark, Long>>()      // 回应已到、音频还没到：(回应, t4)
+    private val rx = java.util.ArrayDeque<LongArray>()            // [回传流样本位置终点, 时刻]
+    private val off = java.util.ArrayDeque<LongArray>()           // [时刻, 往返, θ]
+    private val win = java.util.ArrayDeque<Sample>()
+    @Volatile var last: Sample? = null; private set
+    /** 当前时钟差 θ（节点 − 本机，毫秒）与估计它那次的控制往返 */
+    @Volatile var theta = 0L; private set
+    @Volatile var thetaRtt = -1; private set
+    var lost = 0L; private set
+
+    @Synchronized fun reset() { sent.clear(); waiting.clear(); rx.clear(); off.clear(); win.clear(); last = null; lastMarkMs = 0 }
+
+    /** 发送线程：刚发出一帧（[pos] = 这帧的起始样本位置）。到点返回一个打点（调用方发出去） */
+    @Synchronized fun onSend(pos: Int, nowMs: Long): MmVcMark? {
+        if (nowMs - lastMarkMs < intervalMs) return null
+        lastMarkMs = nowMs
+        val id = nextId++
+        sent[id] = nowMs
+        if (sent.size > 100) { val old = sent.keys.minOrNull(); if (old != null) { sent.remove(old); lost++ } }
+        return MmVcMark(0, id, nowMs, pos)
+    }
+
+    /** 收到回传音频：[endPos] = 这帧结束处在回传流里的样本位置 */
+    @Synchronized fun onRx(endPos: Int, nowMs: Long) {
+        rx.addLast(longArrayOf(endPos.toLong() and 0xffffffffL, nowMs))
+        while (rx.size > 1000) rx.removeFirst()
+        if (waiting.isNotEmpty()) { val it = waiting.iterator(); while (it.hasNext()) { val (m, t4) = it.next(); val tb = rxTime(m.outPos); if (tb != null) { it.remove(); finish(m, t4, tb) } else if (nowMs - t4 > 5000) { it.remove(); lost++ } } }
+    }
+
+    private fun rxTime(outPos: Int): Long? {
+        val p = outPos.toLong() and 0xffffffffL
+        for (e in rx) if (e[0] > p) return e[1]
+        return null
+    }
+
+    /** 节点回应（[t4] = 本机收到时刻） */
+    @Synchronized fun onReply(m: MmVcMark, t4: Long) {
+        if (m.kind != 1 || sent.remove(m.id) == null) return
+        val rtt = ((t4 - m.t1) - (m.t3 - m.t2)).toInt()
+        val th = ((m.t2 - m.t1) + (m.t3 - t4)) / 2
+        off.addLast(longArrayOf(t4, rtt.toLong(), th))
+        while (off.isNotEmpty() && t4 - off.first()[0] > 30_000) off.removeFirst()
+        off.minByOrNull { it[1] }?.let { theta = it[2]; thetaRtt = it[1].toInt() }
+        if (m.flags and MmVcMark.F_NOBLOCK != 0) { lost++; return }
+        val tb = rxTime(m.outPos)
+        if (tb != null) finish(m, t4, tb) else { waiting.add(m to t4); if (waiting.size > 50) { waiting.removeAt(0); lost++ } }
+    }
+
+    private fun finish(m: MmVcMark, t4: Long, tBack: Long) {
+        val th = theta
+        val up = (m.tRecv - th - m.t1).toInt()
+        val down = (tBack - (m.tSend - th)).toInt()
+        val s = Sample(up, (m.tInfer0 - m.tRecv).toInt(), (m.tInfer1 - m.tInfer0).toInt(), (m.tSend - m.tInfer1).toInt(), down, (tBack - m.t1).toInt(), m.flags and MmVcMark.F_GATED != 0, t4)
+        last = s
+        win.addLast(s)
+        while (win.isNotEmpty() && t4 - win.first().atMs > windowMs) win.removeFirst()
+    }
+
+    /** 最近一个窗口的样本（汇总用） */
+    @Synchronized fun window(): List<Sample> = win.toList()
+    /** 最近 2 s 的端到端中位数（界面显示用，抖得没那么厉害）；没有样本 −1 */
+    @Synchronized fun currentMs(nowMs: Long): Int = mmPct(win.filter { nowMs - it.atMs < 2000 }.map { it.total }, .5).let { if (it < 0) last?.takeIf { l -> nowMs - l.atMs < 5000 }?.total ?: -1 else it }
+
+    /** 一行汇总：p50/p95，各段 p50（日志） */
+    fun summary(): String {
+        val w = window(); if (w.isEmpty()) return "无样本（丢 $lost）"
+        val v = w.filter { !it.gated }
+        fun f(sel: (Sample) -> Int, l: List<Sample> = w) = "${mmPct(l.map(sel), .5)}/${mmPct(l.map(sel), .95)}"
+        return "端到端 p50/p95 ${f({ it.total })}ms（${w.size} 个，其中静音 ${w.size - v.size}）= 上行 ${f({ it.up })} + 凑块 ${f({ it.wait })} + 推理 ${f({ it.infer }, v.ifEmpty { w })}" +
+            " + 回传缓冲 ${f({ it.outBuf })} + 下行 ${f({ it.down })}；时钟差 ${theta}ms（往返 ${thetaRtt}ms 估计），丢 $lost"
+    }
+}
+
+/**
+ * 推理节点一侧的打点（第 6 轮，纯逻辑，线程安全）：把请求方的样本位置一路对到「到达 → 推理块开始 / 结束 → 回传出去」。
+ *  - [onReq]：收到打点；[onIn]：收到一帧原声（请求方位置终点 + 时刻）；
+ *  - [onBlock]：引擎每块（输入位置区间、开始 / 结束时刻、是否静音块、这块输出在回传缓冲里的写入起点）；
+ *  - [onSent]：回传线程每发一帧后调（已消费的写入位置 = 写入总数 − 缓冲余量；本帧在回传流里的结束位置）。完成的打点经 [send] 回去。
+ */
+class MmVcNodeTiming(private val now: () -> Long = { System.currentTimeMillis() }) {
+    private class P(val m: MmVcMark, val t2: Long) { var tRecv = 0L; var t0 = 0L; var t1e = 0L; var outW = -1L; var gated = false }
+    private val pend = ArrayList<P>()
+    private val inRing = java.util.ArrayDeque<LongArray>()   // [位置终点, 时刻]
+    @Synchronized fun reset() { pend.clear(); inRing.clear() }
+
+    @Synchronized fun onReq(m: MmVcMark, t2: Long) {
+        if (m.kind != 0) return
+        val p = P(m, t2); val pos = m.pos.toLong() and 0xffffffffL
+        for (e in inRing) if (e[0] > pos) { p.tRecv = e[1]; break }
+        pend.add(p); if (pend.size > 60) pend.removeAt(0)
+    }
+
+    @Synchronized fun onIn(endPos: Int, t: Long) {
+        val e = endPos.toLong() and 0xffffffffL
+        inRing.addLast(longArrayOf(e, t)); while (inRing.size > 600) inRing.removeFirst()
+        for (p in pend) if (p.tRecv == 0L && (p.m.pos.toLong() and 0xffffffffL) < e) p.tRecv = t
+    }
+
+    /** 推理块：输入是请求方位置 [inStart, inEnd)，输出写入回传缓冲的位置从 [outStartW] 起（与输入一一对应） */
+    @Synchronized fun onBlock(inStart: Long, inEnd: Long, t0: Long, t1: Long, gated: Boolean, outStartW: Long) {
+        for (p in pend) {
+            if (p.outW >= 0) continue
+            val pos = p.m.pos.toLong() and 0xffffffffL
+            if (pos in inStart until inEnd) { p.t0 = t0; p.t1e = t1; p.gated = gated; p.outW = outStartW + (pos - inStart) }
+        }
+    }
+
+    /** 回传线程发出一帧后：[consumedW] = 回传缓冲已消费到的写入位置；[txEndPos] = 这帧在回传流里的结束位置。返回要回给请求方的打点 */
+    @Synchronized fun onSent(consumedW: Long, txEndPos: Int): List<MmVcMark> {
+        if (pend.isEmpty()) return emptyList()
+        val t = now(); val out = ArrayList<MmVcMark>()
+        val it = pend.iterator()
+        while (it.hasNext()) {
+            val p = it.next()
+            val stale = t - p.t2 > 5000
+            if ((p.outW in 0..consumedW) || stale) {
+                it.remove()
+                val back = (consumedW - p.outW).coerceIn(0, MmLink.FRAME.toLong()).toInt()
+                val tr = if (p.tRecv > 0) p.tRecv else p.t2
+                out += p.m.copy(kind = 1, t2 = p.t2, tRecv = tr, tInfer0 = if (p.t0 > 0) p.t0 else tr, tInfer1 = if (p.t1e > 0) p.t1e else tr, tSend = t, t3 = now(),
+                    outPos = txEndPos - back, flags = (if (p.gated) MmVcMark.F_GATED else 0) or (if (p.outW < 0) MmVcMark.F_NOBLOCK else 0))
+            }
+        }
+        return out
     }
 }
