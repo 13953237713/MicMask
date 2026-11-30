@@ -105,7 +105,8 @@ jobs:
           # APK 里要有供音写入端的 JNI 符号
           unzip -p dist/MicMask-$VER-android-arm64-v8a.apk lib/arm64-v8a/libmicmask_vocoder.so > "$RUNNER_TEMP/voc.so"
           NM=$(ls "$ANDROID_HOME"/ndk/28.2.13676358/toolchains/llvm/prebuilt/*/bin/llvm-nm | head -1)
-          "$NM" -D --defined-only "$RUNNER_TEMP/voc.so" | grep -q Java_com_taocrypt_micmask_inject_ShmSink_nWrite
+          # 不用 grep -q：提前关管道会让 llvm-nm 以 74 退出，pipefail 下整步失败
+          "$NM" -D --defined-only "$RUNNER_TEMP/voc.so" | grep Java_com_taocrypt_micmask_inject_ShmSink_nWrite
           "$NM" -D --defined-only build/magisk-native/libmicmask_loader.so | grep -E 'zygisk_module_entry'
           "$NM" -D --defined-only build/magisk-native/libmicmask_zyg.so | grep -E 'mm_zyg_(bind|install|prepare|metadata)'
           cp build/micmask-privapp-module.zip dist/MicMask-$VER-privapp-module.zip
