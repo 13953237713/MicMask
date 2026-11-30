@@ -20,6 +20,13 @@ class MainActivity : ComponentActivity() {
     @Volatile private var firstFrame = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 上次启动崩溃 → 先去 :crash 进程的提示页（导出日志 / 安全模式 / 忽略），这里什么都不初始化
+        if (CrashGuard.onLaunch(applicationContext)) {
+            super.onCreate(savedInstanceState)
+            CrashActivity.open(this, "prompt")
+            finish()
+            return
+        }
         val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
         val t0 = SystemClock.uptimeMillis()
@@ -41,8 +48,10 @@ class MainActivity : ComponentActivity() {
             val vm: MainViewModel = viewModel()
             vmRef = vm
             com.taocrypt.micmask.ui2.V2App(vm)
-            LaunchedEffect(Unit) { withFrameNanos { }; firstFrame = true }
+            LaunchedEffect(Unit) { withFrameNanos { }; firstFrame = true; CrashGuard.onFirstFrame(applicationContext) }
         }
+        if (CrashGuard.safeMode) android.widget.Toast.makeText(this,
+            tr("安全模式：本次未加载插件与实验功能、未自动连接。下次正常打开即恢复。"), android.widget.Toast.LENGTH_LONG).show()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -70,7 +79,7 @@ class MainActivity : ComponentActivity() {
         vmRef?.refreshFloatingState()
         vmRef?.refreshLiveFloat()
         // 传音「自动连接」：回到前台时恢复接收 / 连上已配对的接收端（开关在传音页「高级」里，默认开）
-        com.taocrypt.micmask.link.LinkHub.onForeground()
+        if (!CrashGuard.safeMode) com.taocrypt.micmask.link.LinkHub.onForeground()
     }
 }
 

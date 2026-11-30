@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 崩溃页导出的日志 zip（CrashActivity，:crash 进程） -->
+    <cache-path name="logshare" path="logshare/" />
+</paths>

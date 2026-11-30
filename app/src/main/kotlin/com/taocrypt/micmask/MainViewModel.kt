@@ -254,6 +254,9 @@ data class UiState(
     val sfxPlaying: String? = null,
     val sfxGain: Float = 0.8f,
     val sfxLoop: Boolean = false,
+    /** 送音时同时外放（本机扬声器 / 当前输出）：音效包、本地音频各一个开关，默认关 */
+    val sfxMonFx: Boolean = false,
+    val sfxMonLocal: Boolean = false,
     /** 导入/下载中提示（空=空闲） */
     val sfxBusy: String = "",
     /** 语音页分类 0=效果包 1=本地音频 */
@@ -1212,7 +1215,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun initFx() {
         current = this
         _state.value = _state.value.copy(voiceTab = prefs.getInt("voice_tab", 0), sounds = SoundBoard.list(ctx), sfxTab = prefs.getInt("sfx_tab", 0), gridLayout = prefs.getBoolean("grid_layout", true),
-            sfxGain = prefs.getFloat("sfx_gain", 0.8f), sfxLoop = prefs.getBoolean("sfx_loop", false), fx = loadFx("fx"), fxPreset = prefs.getString("fx_preset", "原声") ?: "原声",
+            sfxGain = prefs.getFloat("sfx_gain", 0.8f), sfxLoop = prefs.getBoolean("sfx_loop", false),
+            sfxMonFx = prefs.getBoolean("sfx_mon_fx", false), sfxMonLocal = prefs.getBoolean("sfx_mon_local", false), fx = loadFx("fx"), fxPreset = prefs.getString("fx_preset", "原声") ?: "原声",
             fxCard = loadFx("fx_card"), fxCardPreset = prefs.getString("fx_card_preset", "原声") ?: "原声",
             userPresets = mapOf(1 to loadUserPresets(1), 2 to loadUserPresets(2)),
             pitchSemis = prefs.getFloat("pitch_semis", 0f), aiSemis = prefs.getFloat("ai_semis", 0f),
@@ -1765,6 +1769,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun renameSound(s: SoundBoard.Sound, n: String) { if (!SoundBoard.rename(s, n)) _state.value = _state.value.copy(toast = tr("重名或无法改名")); refreshSounds() }
     fun setSfxGain(v: Float) { _state.value = _state.value.copy(sfxGain = v); prefs.edit().putFloat("sfx_gain", v).apply() }
     fun setSfxLoop(v: Boolean) { _state.value = _state.value.copy(sfxLoop = v); prefs.edit().putBoolean("sfx_loop", v).apply() }
+    /** 送音时同时外放：[fx]=true 音效包页，false 本地音频页 */
+    fun setSfxMonitor(fx: Boolean, v: Boolean) {
+        _state.value = if (fx) _state.value.copy(sfxMonFx = v) else _state.value.copy(sfxMonLocal = v)
+        prefs.edit().putBoolean(if (fx) "sfx_mon_fx" else "sfx_mon_local", v).apply()
+        if (!v && _state.value.sfxPlaying != null && com.taocrypt.micmask.inject.MicInjector.liveOn) SpeakerSfx.stopSfx()
+        L.i("UI 送音时同时外放（${if (fx) "音效包" else "本地音频"}）→ $v")
+    }
     private fun stopSoundLocal() { sfxJob?.cancel(); sfxJob = null; if (_state.value.sfxPlaying != null) _state.value = _state.value.copy(sfxPlaying = null) }
     fun stopSound() { stopSoundLocal(); com.taocrypt.micmask.inject.MicInjector.stopSfx(); SpeakerSfx.stopSfx() }
     /** 点一下播放（再点同一个停止）。没在变声时自动以声卡模式打开麦克风通道。 */
@@ -1804,6 +1815,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             val n = kotlinx.coroutines.withContext(Dispatchers.IO) { inj.playSfx(s.file, _state.value.sfxGain, _state.value.sfxLoop) }
             if (n <= 0) { _state.value = _state.value.copy(sfxPlaying = null, toast = tr("播放失败")); return@launch }
+            // 送音时同时外放：同一份素材在 App 里用媒体流（USAGE_MEDIA，音量跟随媒体音量、走当前输出）再放一份给自己听。
+            // 与注入路径无关（AudioPolicy 注入、进程内供音模块都一样）；耳返开着时耳返里已经有它，不重复放。
+            val mon = if (SoundBoard.isFx(s)) _state.value.sfxMonFx else _state.value.sfxMonLocal
+            if (mon && !(_state.value.liveMonitor && inj.liveOn))
+                kotlinx.coroutines.withContext(Dispatchers.IO) { SpeakerSfx.playSfx(s.file, _state.value.sfxGain, _state.value.sfxLoop) }
             if (!_state.value.sfxLoop) {
                 kotlinx.coroutines.delay(n * 1000L / SoundBoard.SR + 100)
                 if (_state.value.sfxPlaying == id) _state.value = _state.value.copy(sfxPlaying = null)
@@ -1819,6 +1835,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
     /** 启动时恢复上次的悬浮窗开关 */
     private fun restoreLiveFloat() {
+        if (CrashGuard.safeMode) return   // 安全模式不恢复悬浮窗
         if (prefs.getBoolean("lf_on", false) && !LiveFloatService.running && canFloat()) {
             LiveFloatService.toggle(ctx, true); _state.value = _state.value.copy(liveFloat = true)
             L.i("UI 恢复悬浮窗")

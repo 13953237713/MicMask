@@ -105,6 +105,8 @@ internal fun LazyListScope.linkPage(vm: MainViewModel, st: UiState) {
     item(key = "link_recv_t") { SmallTitle(tr("接收")) }
     item(key = "link_recv") { LinkRecvCard(st) }
     item(key = "link_adv") { LinkAdvanced() }
+    // 2.1.1-alpha.17：远程连接（Tailscale，实验）从设置挪到传音页（设置里只留跳转）
+    item(key = "link_ts") { LinkTailscaleSection() }
     item(key = "link_end") { Spacer(Modifier.height(24.dp)) }
 }
 
@@ -477,6 +479,35 @@ private fun LinkRecvCard(st: UiState) {
     }
 }
 
+// ------------------------------------------------------------------ 远程连接（Tailscale，实验）
+
+/** 设置 › 远程连接 跳转：切到传音页、展开并滚到 Tailscale 区（[LINK_TS_INDEX] = 上面 linkPage 里 link_ts 的序号） */
+internal object LinkJump {
+    val tsReq = androidx.compose.runtime.mutableIntStateOf(0)
+    /** 已处理到的请求号：页面重新进入组合时不重复切页 / 滚动 */
+    var pagerDone = 0
+    var scrollDone = 0
+    const val LINK_TS_INDEX = 5
+}
+
+@Composable
+private fun LinkTailscaleSection() {
+    val ts by LinkTailscale.state.collectAsStateWithLifecycle()
+    var open by rememberSaveable { mutableStateOf(false) }
+    val req = LinkJump.tsReq.intValue
+    LaunchedEffect(req) { if (req > 0) open = true }
+    val summary = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    Column {
+        Row(Modifier.fillMaxWidth().clickable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
+            SmallTitle(tr("远程连接（Tailscale，实验）"), Modifier.weight(1f))
+            if (!open) Text((if (!ts.enabled) tr("已关") else if (ts.phase == LinkTailscale.RUNNING) tr("在线") else tr("已开")) + "  ", fontSize = 13.sp, color = summary, maxLines = 1)
+            Text(if (open) tr("收起 ▴") else tr("展开 ▾"), Modifier.padding(end = 28.dp), fontSize = 13.sp, color = summary)
+        }
+        if (open) TailscaleSetting()
+        else if (ts.notice.isNotEmpty()) Text(ts.notice, Modifier.padding(horizontal = 28.dp), fontSize = 13.sp, color = MiuixTheme.colorScheme.error)
+    }
+}
+
 // ------------------------------------------------------------------ 高级
 
 @Composable
@@ -560,7 +591,7 @@ private fun DeviceNameDialog(onDismiss: () -> Unit) {
 
 
 
-// ------------------------------------------------------------------ 设置 › 远程连接（Tailscale，实验）（第 5 轮，同电脑版）
+// ------------------------------------------------------------------ 传音 › 远程连接（Tailscale，实验）（第 5 轮，同电脑版；alpha.17 起从设置挪到传音页）
 
 /** 设置页：开关 → 首次说明（条款 / 隐私 / 商标）→ 下载插件（进度）→ 浏览器登录 → 显示 tailnet 地址；登出并删除插件 */
 @Composable
@@ -617,7 +648,10 @@ internal fun TailscaleSetting() {
                 }
                 if (ts.phase == LinkTailscale.ERROR || ts.phase == LinkTailscale.NOT_PUBLISHED)
                     Text(tr("重试"), fontSize = 14.sp, color = primary, modifier = Modifier.clickable { LinkTailscale.enable() })
+                if (ts.phase == LinkTailscale.PAUSED)
+                    Text(tr("启动"), fontSize = 14.sp, color = primary, modifier = Modifier.clickable { LinkTailscale.enable() })
             }
+            if (ts.notice.isNotEmpty()) Text(ts.notice, fontSize = 13.sp, color = MiuixTheme.colorScheme.error)
             var ctl by remember { mutableStateOf(LinkTailscale.controlUrl) }
             TextField(value = ctl, onValueChange = { ctl = it.trim().take(200) }, label = tr("控制服务器（留空 = Tailscale；自建 Headscale 填 https://…）"), singleLine = true, modifier = Modifier.fillMaxWidth(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))

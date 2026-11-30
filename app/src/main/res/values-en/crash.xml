@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sc_export_logs">Export logs</string>
+    <string name="sc_export_logs_long">Export logs (if the app crashes)</string>
+    <string name="sc_safe_mode">Safe mode</string>
+    <string name="sc_safe_mode_long">Start in safe mode</string>
+</resources>

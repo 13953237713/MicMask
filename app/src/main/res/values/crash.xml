@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sc_export_logs">导出日志</string>
+    <string name="sc_export_logs_long">导出日志（闪退时用）</string>
+    <string name="sc_safe_mode">安全模式</string>
+    <string name="sc_safe_mode_long">以安全模式启动</string>
+    <style name="Theme.MicMask.Crash" parent="android:Theme.DeviceDefault.Light.Dialog">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowCloseOnTouchOutside">false</item>
+    </style>
+</resources>

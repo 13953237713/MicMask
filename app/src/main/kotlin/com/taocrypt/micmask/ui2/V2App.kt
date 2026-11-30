@@ -301,6 +301,9 @@ private val TabTitles get() = listOf(tr("变声"), tr("传音"), tr("语音"), t
 private fun MainTabs(vm: MainViewModel, st: UiState, ui: UiPrefs, page0: Int, onPage: (Int) -> Unit, open: (String) -> Unit) {
     val pager = rememberPagerState(initialPage = page0.coerceIn(0, Tabs.size - 1)) { Tabs.size }
     LaunchedEffect(pager) { snapshotFlow { pager.currentPage }.collect { onPage(it) } }
+    // 设置 › 远程连接 → 切到传音页（展开与滚动在传音页自己做）
+    val tsJump = LinkJump.tsReq.intValue
+    LaunchedEffect(tsJump) { if (tsJump > LinkJump.pagerDone) { LinkJump.pagerDone = tsJump; pager.animateScrollToPage(1, animationSpec = tabSpring) } }
     val scope = rememberCoroutineScope()
     val floating = Build.VERSION.SDK_INT >= 33
     val surface = MiuixTheme.colorScheme.surface
@@ -327,8 +330,11 @@ private fun MainTabs(vm: MainViewModel, st: UiState, ui: UiPrefs, page0: Int, on
                     }, topBar = { TopAppBar(title = TabTitles[page], scrollBehavior = sb) },
                     contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0)) { pad ->
                     val bottom = if (floating) 100.dp else 16.dp
+                    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                    if (page == 1) LaunchedEffect(tsJump) { if (tsJump > LinkJump.scrollDone) { LinkJump.scrollDone = tsJump; kotlinx.coroutines.delay(400); listState.animateScrollToItem(LinkJump.LINK_TS_INDEX) } }
                     LazyColumn(
                         Modifier.fillMaxSize().overScrollVertical().nestedScroll(sb.nestedScrollConnection),
+                        state = listState,
                         contentPadding = PaddingValues(top = pad.calculateTopPadding(), bottom = bottom),
                     ) {
                         when (page) {
@@ -1429,6 +1435,12 @@ private fun SfxHeader(vm: MainViewModel, st: UiState, open: (String) -> Unit) {
                 Text(tr("送麦时循环"), Modifier.weight(1f), fontSize = 14.sp)
                 top.yukonga.miuix.kmp.basic.Switch(checked = st.sfxLoop, onCheckedChange = { vm.setSfxLoop(it) })
             }
+            // 送音时同时外放（音效包、本地音频各自一个开关）
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("送音时同时外放"), Modifier.weight(1f), fontSize = 14.sp)
+                top.yukonga.miuix.kmp.basic.Switch(checked = if (fx) st.sfxMonFx else st.sfxMonLocal, onCheckedChange = { vm.setSfxMonitor(fx, it) })
+            }
+            Text(tr("送给对方的同时在本机播放（扬声器或当前耳机），音量跟随媒体音量。外放可能被麦克风收进去，建议戴耳机。"), fontSize = 12.sp, color = Summary)
             if (fx) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(tr("制作音效包"), onClick = { open("mim3") }, enabled = st.sfxBusy.isEmpty(), modifier = Modifier.weight(1f))
                 TextButton(if (st.sfxBusy.isNotEmpty()) st.sfxBusy else tr("导入音效包"), onClick = { fxPicker.launch(arrayOf("*/*")) },
@@ -1723,12 +1735,12 @@ private fun LazyListScope.settingsPage(vm: MainViewModel, st: UiState, open: (St
         }
     }
     item {
-        // 第 5 轮：远程连接（Tailscale，实验），同电脑版设置
-        var f by rememberFold("ts")
+        // 远程连接（Tailscale，实验）：2.1.1-alpha.17 起挪到传音页，这里只留跳转
         val tsu by com.taocrypt.micmask.link.LinkTailscale.state.collectAsStateWithLifecycle()
-        Column {
-            FoldTitle("ts", tr("远程连接（Tailscale，实验）"), if (!tsu.enabled) tr("已关") else if (tsu.phase == com.taocrypt.micmask.link.LinkTailscale.RUNNING) tr("在线") else tr("已开"), f) { f = it }
-            if (!f) TailscaleSetting()
+        Card(Modifier.fillMaxWidth().padding(PagePad).padding(top = 8.dp)) {
+            ArrowPreference(title = tr("远程连接（Tailscale，实验）"),
+                summary = tr("已移到「传音」页底部") + " · " + (if (!tsu.enabled) tr("已关") else if (tsu.phase == com.taocrypt.micmask.link.LinkTailscale.RUNNING) tr("在线") else tr("已开")),
+                onClick = { LinkJump.tsReq.intValue++ })
         }
     }
     item { SmallTitle(tr("其他")) }

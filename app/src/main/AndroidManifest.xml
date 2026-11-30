@@ -70,6 +70,8 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 桌面长按图标：导出日志 / 安全模式（静态快捷方式，指向 :crash 进程，主界面闪退、强制停止后也能用） -->
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
             <!-- 分享 / 打开方式：音频送去文件变声，.onnx/.zip 导入模型 -->
             <intent-filter android:label="@string/share_label">
                 <action android:name="android.intent.action.SEND" />
@@ -91,6 +93,20 @@
                 <data android:mimeType="application/zip" />
             </intent-filter>
         </activity>
+
+        <!-- 崩溃提示 / 导出日志 / 安全模式：独立轻量进程，不初始化引擎、注入、插件（主进程启动即崩也能打开） -->
+        <activity
+            android:name=".CrashActivity"
+            android:exported="false"
+            android:process=":crash"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.taocrypt.micmask.crash"
+            android:theme="@style/Theme.MicMask.Crash" />
+        <!-- Tailscale 插件宿主：插件 .so 只加载进 :ts 进程，崩溃不影响 App -->
+        <service
+            android:name=".link.TsService"
+            android:exported="false"
+            android:process=":ts" />
 
         <!-- QQ 语音代发：监听 QQ 进入录音态，自动外放合成好的语音 -->
         <!-- 应用内更新下载：前台服务保证通知常驻、进度实时刷新 -->
@@ -160,6 +176,17 @@
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
+        </provider>
+        <!-- :crash 进程自用的分享通道（主进程起不来时主 FileProvider 不可用） -->
+        <provider
+            android:name=".CrashFileProvider"
+            android:authorities="${applicationId}.crashfiles"
+            android:exported="false"
+            android:grantUriPermissions="true"
+            android:process=":crash">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/crash_paths" />
         </provider>
     </application>
 

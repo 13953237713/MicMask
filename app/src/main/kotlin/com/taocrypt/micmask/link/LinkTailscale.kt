@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import com.taocrypt.micmask.CrashGuard
 import com.taocrypt.micmask.L
 import com.taocrypt.micmask.tr
 import com.taocrypt.micmask.ts.TsInterfaces
@@ -32,6 +33,8 @@ data class TsUi(
     val peers: List<TsPeer> = emptyList(),
     val pluginVersion: String = "",
     val health: List<String> = emptyList(),
+    /** 开关关着也要显示的提示（插件崩溃后自动停用等） */
+    val notice: String = "",
 )
 
 /**
@@ -44,6 +47,8 @@ data class TsUi(
  *  - 接入共享协议：在线后把插件侧共用的 [TsLinkAdapter] 设为 [TsBridge.current] → 本机 tailnet 地址并入「本机地址」与二维码，
  *    接收端口经 expose 暴露到 tailnet，发送连 tailnet 地址时经插件 dial 的本机端口；发送卡列出 tailnet 里的设备（tailnet 没有组播，搜不到 mDNS）。
  *  - 节点跑在 App 进程里，靠传音的前台服务保活；App 被冻结 / 杀掉时 tailnet 连接会断（见 plugins/tailscale/README.md「Android 注意事项」）。
+ *  - 2.1.1-alpha.17：插件 .so 只在独立进程 :ts 里加载（[TsService] / [RemoteTsNode]），插件崩溃不再带崩 App；
+ *    alpha.16 在主进程里加载，Go 运行时一出事整个 App 闪退，且启动时自动加载导致每次打开都闪退。
  */
 @SuppressLint("StaticFieldLeak")
 object LinkTailscale {
@@ -55,6 +60,8 @@ object LinkTailscale {
 
     const val OFF = 0; const val CHECKING = 1; const val NOT_PUBLISHED = 2; const val DOWNLOADING = 3; const val STARTING = 4
     const val NEEDS_LOGIN = 5; const val RUNNING = 6; const val ERROR = 7
+    /** 开关开着，但本次启动没有自动启动节点（安全模式 / 本版本还没确认插件能正常跑），点「启动」 */
+    const val PAUSED = 8
 
     private val _state = MutableStateFlow(TsUi())
     val state: StateFlow<TsUi> = _state
@@ -62,6 +69,8 @@ object LinkTailscale {
 
     @Volatile private var app: Context? = null
     @Volatile private var node: TsNode? = null
+    /** :ts 进程里的插件宿主（2.1.1-alpha.17：插件不再加载进主进程） */
+    @Volatile private var remote: RemoteTsNode? = null
     @Volatile private var adapter: TsLinkAdapter? = null
     @Volatile private var gen = 0
     private var netCb: ConnectivityManager.NetworkCallback? = null
@@ -78,13 +87,70 @@ object LinkTailscale {
     /** 本机能不能用（只有 arm64 手机有插件版本） */
     fun supported(): Boolean = TsPlugin.platformId() != null
 
-    /** App 启动（LinkHub.init）：上次开着且插件已下载过 → 后台启动节点（不联网下载） */
+    /**
+     * App 启动（LinkHub.init）。2.1.1-alpha.17 起：
+     *  - 上次插件在加载 / 启动中把进程带崩了（:ts 进程留下的组件标记）→ 自动关掉开关并提示；
+     *  - 安全模式，或本版本 App + 这份插件还没确认能正常跑起来（ts_ok）→ 不自动启动，只显示「启动」；
+     *    alpha.16 装了插件后覆盖安装新版本时走这条，保证能打开 App（不用清数据）；
+     *  - 否则延迟 3 秒在 :ts 进程里启动（不在主进程启动路径上加载任何原生库）。
+     */
     fun init(ctx: Context) {
         if (app != null) return
         app = ctx.applicationContext
-        val on = prefs()?.getBoolean("ts_on", false) ?: false
+        var on = prefs()?.getBoolean("ts_on", false) ?: false
+        CrashGuard.diedIn(ctx, CrashGuard.COMP_TAILSCALE)?.let { m ->
+            L.w("传音：Tailscale：上次插件在加载 / 启动中崩溃（$m），已自动关闭远程连接")
+            if (on) { prefs()?.edit()?.putBoolean("ts_on", false)?.putString("ts_ok", "")?.apply(); on = false }
+            upd { it.copy(notice = tr("Tailscale 插件上次在加载时崩溃，已自动关闭远程连接。可在「设置 › 日志」导出日志发给开发者；插件更新后再打开。")) }
+            toastLater(tr("Tailscale 插件上次崩溃，已自动关闭远程连接"))
+        }
         upd { it.copy(enabled = on) }
-        if (on && TsPlugin.installed(dir) != null) { val g = ++gen; Thread({ runCatching { bringUp(g, false) }.onFailure { fail(g, it) } }, "mm-ts").apply { isDaemon = true; start() } }
+        val inst = TsPlugin.installed(dir)
+        if (!on || inst == null) return
+        val okKey = "${CrashGuard.versionCode(ctx)}:${inst.sha256}"
+        when {
+            CrashGuard.safeMode -> upd { it.copy(phase = PAUSED, message = tr("安全模式：本次没有自动启动插件")) }
+            prefs()?.getString("ts_ok", "") != okKey -> {
+                log("本版本还没确认插件能正常运行，不自动启动（点「启动」）")
+                upd { it.copy(phase = PAUSED, message = tr("App 已更新：为安全起见没有自动启动插件，点「启动」")) }
+            }
+            else -> { val g = ++gen; Thread({ runCatching { Thread.sleep(3000); if (g == gen) bringUp(g, false) }.onFailure { fail(g, it) } }, "mm-ts").apply { isDaemon = true; start() } }
+        }
+    }
+
+    private fun toastLater(m: String) {
+        val c = app ?: return
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ runCatching { android.widget.Toast.makeText(c, m, android.widget.Toast.LENGTH_LONG).show() } }, 1500)
+    }
+
+    /** :ts 进程死了（插件崩溃 / 被系统杀）：主进程不受影响；加载 / 启动中死的自动关开关 */
+    private fun onHostDied(r: RemoteTsNode) {
+        if (remote !== r) return
+        remote = null
+        val ctx = app ?: return
+        val inLoad = CrashGuard.diedIn(ctx, CrashGuard.COMP_TAILSCALE)
+        L.w("传音：Tailscale：插件进程退出${if (inLoad != null) "（在加载 / 启动中：$inLoad）" else ""}")
+        val wasOn = _state.value.enabled
+        gen++
+        node = null
+        dropAdapter(); unwatchNet()
+        LinkHub.refreshIps()
+        if (inLoad != null) {
+            prefs()?.edit()?.putBoolean("ts_on", false)?.putString("ts_ok", "")?.apply()
+            upd { TsUi(enabled = false, pluginVersion = it.pluginVersion, notice = tr("Tailscale 插件加载时崩溃，已自动关闭远程连接（App 没有受影响）。可在「设置 › 日志」导出日志发给开发者。")) }
+            if (wasOn) toastLater(tr("Tailscale 插件崩溃，已自动关闭远程连接"))
+        } else if (wasOn) upd { it.copy(phase = ERROR, progress = -1f, loginUrl = null, message = tr("插件进程意外退出（可能崩溃）。点「重试」重新启动")) }
+        // 系统要过一会儿才记下退出原因：稍后整理成崩溃报告（含 :ts 的 stderr 尾部）
+        Thread({ runCatching { Thread.sleep(2000); CrashGuard.collectExits(ctx) } }, "mm-ts-exit").apply { isDaemon = true; start() }
+    }
+
+    /** 拿到（必要时拉起）:ts 进程并加载插件 */
+    private fun host(inst: TsPlugin.Installed): TsNode {
+        val ctx = app ?: throw IllegalStateException("not initialized")
+        val r = remote?.takeIf { !it.dead } ?: RemoteTsNode.connect(ctx) { remote?.let { onHostDied(it) } }.also { remote = it }
+        log("在独立进程 :ts 里加载插件 ${inst.file.name}（${inst.version}）")
+        r.load(inst)
+        return r
     }
 
     /** tailnet 地址或名字（规则在共享适配层） */
@@ -94,7 +160,7 @@ object LinkTailscale {
     fun enable() {
         if (app == null) return
         prefs()?.edit()?.putBoolean("ts_on", true)?.apply()
-        upd { it.copy(enabled = true, phase = CHECKING, message = tr("正在检查插件…")) }
+        upd { it.copy(enabled = true, phase = CHECKING, message = tr("正在检查插件…"), notice = "") }
         val g = ++gen
         Thread({ runCatching { bringUp(g, true) }.onFailure { fail(g, it) } }, "mm-ts").apply { isDaemon = true; start() }
     }
@@ -116,6 +182,9 @@ object LinkTailscale {
         setConsented(false)
         Thread({
             runCatching { b?.logout(true) }.onFailure { log("登出出错：${it.message}") }
+            // 结束 :ts 进程：已加载的 .so 随之卸掉，删文件后下次打开开关重新下载、不用重启 App
+            remote?.let { r -> remote = null; r.kill() }
+            node = null
             runCatching { TsPlugin.uninstall(dir, keepState = false) }
             log("已登出并删除插件文件")
         }, "mm-ts-logout").apply { isDaemon = true; start() }
@@ -136,10 +205,10 @@ object LinkTailscale {
 
     private fun bringUp(g: Int, allowDownload: Boolean) {
         val ctx = app ?: return
-        var b = TsPlugin.loadedOrNull()
+        var b: TsNode? = node?.takeIf { remote?.dead == false }
         if (b == null) {
             val have = TsPlugin.installed(dir)
-            if (have != null && !allowDownload) b = TsPlugin.load(have)
+            if (have != null && !allowDownload) b = host(have)
             else {
                 upd { it.copy(phase = CHECKING, message = tr("正在检查插件…")) }
                 val m = try { fetchManifest() } catch (e: NotPublished) {
@@ -149,9 +218,9 @@ object LinkTailscale {
                     }
                 }
                 if (g != gen) return
-                b = if (m == null) TsPlugin.load(have!!) else {
+                b = if (m == null) host(have!!) else {
                     val a = m.forThisDevice() ?: throw IllegalStateException(tr("插件没有这台手机的版本（{0}，只支持 64 位 arm64）", System.getProperty("os.arch") ?: "?"))
-                    if (have != null && have.version == m.version && have.sha256 == a.sha256) TsPlugin.load(have) else {
+                    if (have != null && have.version == m.version && have.sha256 == a.sha256) host(have) else {
                         upd { it.copy(phase = DOWNLOADING, progress = 0f, message = tr("正在测速…")) }
                         val order = runCatching { kotlinx.coroutines.runBlocking { com.taocrypt.micmask.update.Updater.plan(ctx, a.urls.first()) } }.getOrDefault(listOf(null))
                         val urls = (order.map { com.taocrypt.micmask.update.Updater.mirrorUrl(it, a.urls.first()) } + a.urls).distinct()
@@ -159,7 +228,7 @@ object LinkTailscale {
                         upd { it.copy(message = tr("正在下载插件（约 {0} MB）…", "%.1f".format(a.size / 1048576.0))) }
                         val inst = TsPlugin.install(dir, m, a.copy(urls = urls), { done, total -> upd { it.copy(progress = if (total > 0) done.toFloat() / total else -1f) } }, { g == gen })
                         log("插件已下载并校验 SHA-256：${inst.file.name}（${inst.version}）")
-                        TsPlugin.load(inst)
+                        host(inst)
                     }
                 }
             }
@@ -170,6 +239,8 @@ object LinkTailscale {
         runCatching { b.setLogFile(File(ctx.filesDir, "logs/tailscale-plugin.log").also { it.parentFile?.mkdirs() }.path) }
         upd { it.copy(phase = STARTING, progress = -1f, pluginVersion = ver, message = tr("正在启动节点…")) }
         val host = TsLinkAdapter.hostName(LinkHub.deviceName(), "micmask-phone")
+        // 启动前先给一次网卡列表：插件 netmon 一上来就用真实列表，不走「拨 8.8.8.8 猜出口地址」的合成网卡
+        runCatching { b.setInterfaces(TsInterfaces.currentJson()) }
         val url = b.start(stateDir.path, host, null, controlUrl.ifBlank { null }, ephemeral = false, waitMs = 15_000)
         runCatching { b.setInterfaces(TsInterfaces.currentJson()) }
         watchNet(b)
@@ -198,9 +269,15 @@ object LinkTailscale {
     /** 状态轮询：登录前 2 秒一次，在线后 5 秒一次（含 peers） */
     private fun poll(g: Int, b: TsNode) {
         var wasRunning = false
+        var okMarked = false
         while (g == gen) {
             val st = runCatching { b.status(withPeers = true) }.getOrElse { fail(g, it); return }
             if (g != gen) return
+            if (!okMarked && (st.running || st.loginUrl != null)) {
+                okMarked = true
+                // 本版本 App + 这份插件能正常跑：之后启动 App 时才自动启动
+                runCatching { val ctx = app!!; TsPlugin.installed(dir)?.let { prefs()?.edit()?.putString("ts_ok", "${CrashGuard.versionCode(ctx)}:${it.sha256}")?.apply() } }
+            }
             val peers = st.peers.sortedWith(compareByDescending<TsPeer> { it.online }.thenBy { it.name })
             upd { it.copy(ips = st.ips, selfName = st.self ?: "", tailnet = st.tailnet ?: "", health = st.health, peers = peers) }
             when {

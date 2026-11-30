@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 桌面长按图标的静态快捷方式：都打开 :crash 进程的 CrashActivity（不经过主进程初始化）。
+     targetPackage 必须写死 applicationId（静态快捷方式不支持占位符）。 -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="export_logs"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/sc_export_logs"
+        android:shortcutLongLabel="@string/sc_export_logs_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.taocrypt.micmask"
+            android:targetClass="com.taocrypt.micmask.CrashActivity">
+            <extra android:name="mode" android:value="export" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="safe_mode"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/sc_safe_mode"
+        android:shortcutLongLabel="@string/sc_safe_mode_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.taocrypt.micmask"
+            android:targetClass="com.taocrypt.micmask.CrashActivity">
+            <extra android:name="mode" android:value="safe" />
+        </intent>
+    </shortcut>
+</shortcuts>
