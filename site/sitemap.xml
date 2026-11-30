@@ -14,4 +14,8 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://micmask.taocrypt.com/"/>
     <changefreq>weekly</changefreq>
   </url>
+  <url>
+    <loc>https://micmask.taocrypt.com/desktop/manual</loc>
+    <changefreq>weekly</changefreq>
+  </url>
 </urlset>

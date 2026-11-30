@@ -2,7 +2,7 @@ name: pages
 on:
   push:
     branches: [main]
-    paths: ["site/**", "docs/manual.md", "docs/screenshots/**", "tools/site_en.py", ".github/workflows/pages.yml"]
+    paths: ["site/**", "docs/manual.md", "docs/desktop-manual.md", "docs/screenshots/**", "tools/site_en.py", ".github/workflows/pages.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,6 +23,8 @@ jobs:
           cp -r site/. _site/
           python3 tools/site_en.py site/index.html _site/en.html
           cp docs/manual.md _site/manual.md
+          # 电脑版手册（/desktop/manual 页面读它；文件还没合进 main 时页面自动改读 GitHub raw 上的分支版本）
+          if [ -f docs/desktop-manual.md ]; then cp docs/desktop-manual.md _site/desktop/manual.md; fi
           cp docs/screenshots/0*.png _site/screenshots/
           echo "micmask.taocrypt.com" > _site/CNAME
           touch _site/.nojekyll

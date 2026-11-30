@@ -633,7 +633,59 @@ footer .brand .mark svg { width: 13px; height: 13px; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
   html { scroll-behavior: auto; }
 }
+
+/* ============ 电脑版（Windows）：按访问平台切换首屏下载 ============ */
+.only-win { display: none !important; }
+html[data-platform="win"] .only-win { display: revert !important; }
+html[data-platform="win"] .btn.only-win { display: inline-flex !important; }
+html[data-platform="win"] .win-lead.only-win { display: flex !important; }
+html[data-platform="win"] .not-win { display: none !important; }
+.desk-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 16px; margin-top: 24px; }
+@media (max-width: 860px) { .desk-grid { grid-template-columns: 1fr; } }
+.desk-card { background: var(--surface); border-radius: var(--radius); padding: 28px clamp(20px, 3vw, 32px); min-width: 0; }
+.desk-card h3 { font-size: 17px; margin: 0 0 8px; }
+.desk-card h3 + ul, .desk-card h3 + p { margin-top: 0; }
+.desk-card ul { padding-left: 1.2em; margin: 0 0 18px; color: var(--text-2); font-size: 15px; }
+.desk-card li { margin: 4px 0; }
+.desk-card p { color: var(--text-2); font-size: 15px; margin: 0 0 14px; }
+.desk-card a:not(.btn) { color: var(--agent); text-decoration: none; }
+.desk-card a:not(.btn):hover { text-decoration: underline; }
+.desk-ver { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+.desk-ver b { font-size: 26px; letter-spacing: -.01em; }
+.desk-ver i { font-style: normal; font-size: 12px; font-weight: 600; color: var(--agent); background: var(--agent-light); border-radius: 999px; padding: 2px 10px; }
+.desk-ver span { color: var(--text-3); font-size: 14px; }
+.desk-btns { display: flex; gap: 10px; flex-wrap: wrap; }
+.desk-btns .btn small { font-weight: 500; opacity: .75; margin-left: 4px; }
+.desk-card .btn.ghost { background: var(--fill); }
+.desk-card .btn.ghost:hover { background: var(--fill-faint); }
+.desk-sha { margin-top: 18px; background: var(--fill-faint); border-radius: 16px; padding: 0 16px; }
+.desk-sha summary { cursor: pointer; padding: 12px 0; font-size: 14px; color: var(--text-2); }
+#desk-sha code { display: block; font-family: var(--mono); font-size: 12.5px; word-break: break-all; color: var(--text-2); margin: 2px 0 10px; }
+#desk-sha code b { color: var(--text); font-weight: 600; }
+.desk-sha p code { font-family: var(--mono); font-size: 12.5px; background: var(--fill); border-radius: 6px; padding: 1px 6px; }
+.desk-sha p { font-size: 13px; margin: 0 0 12px; }
+.desk-teaser { margin: 16px 0 0; color: var(--text-3); font-size: 14px; }
+.hero .win-lead { display: flex; gap: 10px; align-items: flex-start; background: var(--agent-light); color: var(--text); border-radius: 18px; padding: 12px 16px; margin: 18px 0 20px; font-size: 15px; }
+.hero .win-lead svg { flex: none; width: 20px; height: 20px; margin-top: 1px; fill: var(--agent); }
 </style>
+<script>
+/* 访问平台：Windows 桌面 → data-platform="win"（首屏改为电脑版下载与说明）；手机 → phone；其它桌面（macOS / Linux）→ desk。
+   UA 判断为主，Client Hints（navigator.userAgentData）可用时优先；?platform=win|phone|desk 可手动切换并记住（页面上也有切换链接） */
+(function () {
+  var p = null;
+  try {
+    var q = (location.search.match(/[?&]platform=(win|phone|desk)\b/) || [])[1];
+    if (q) { p = q; localStorage.setItem("micmask-platform", q); } else p = localStorage.getItem("micmask-platform");
+  } catch (e) {}
+  if (!p) {
+    var ua = navigator.userAgent || "", d = navigator.userAgentData, plat = (d && d.platform) || navigator.platform || "";
+    var mobile = (d && d.mobile) || /Android|iPhone|iPad|iPod|Mobile|Windows Phone|HarmonyOS/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+    p = mobile ? "phone" : (/Windows NT/i.test(ua) || /^Win/i.test(plat)) ? "win" : "desk";
+  }
+  document.documentElement.setAttribute("data-platform", p);
+  window.__MM_PLATFORM = p;
+})();
+</script>
 <script>
 (function () {
   // 语言只由地址决定：/ 是中文，/en 是英文（en.html 由 tools/site_en.py 在部署时生成）。
@@ -660,10 +712,12 @@ footer .brand .mark svg { width: 13px; height: 13px; }
       <a class="opt" href="#how" data-i18n="nav.how">怎么用</a>
       <a class="opt" href="#features" data-i18n="nav.features">能力</a>
       <a class="opt" href="#privacy" data-i18n="nav.privacy">隐私</a>
+      <a class="opt" href="#desktop" data-i18n="nav.desktop">电脑版</a>
       <a class="opt" href="#faq" data-i18n="nav.faq">常见问题</a>
       <span class="lang" role="group" aria-label="语言 / Language"><a href="/en" lang="en" hreflang="en" data-lang="en">EN</a><a href="/" lang="zh-CN" hreflang="zh-CN" data-lang="zh">中文</a></span>
     </nav>
-    <a class="btn" href="https://github.com/Taocrypt/MicMask/releases/latest" target="_blank" rel="noopener" data-dl data-i18n="nav.download">下载</a>
+    <a class="btn not-win" href="https://github.com/Taocrypt/MicMask/releases/latest" target="_blank" rel="noopener" data-dl data-i18n="nav.download">下载</a>
+    <a class="btn only-win" href="#desktop" data-i18n="nav.dlWin">下载电脑版</a>
   </div>
 </header>
 
@@ -676,23 +730,32 @@ footer .brand .mark svg { width: 13px; height: 13px; }
       <span class="eyebrow"><i></i><span data-i18n="hero.eyebrow">开源免费 · <span class="mm-ver">2.0.0</span> <span class="mm-chan">正式版</span></span></span>
       <h1 data-i18n="hero.h1">把你的声音，<br><span class="shine">实时换一副</span></h1>
       <p class="lead" data-i18n="hero.lead">安卓端原生的实时 AI 变声。MicMask 借助 Shizuku 把变声直接送进系统麦克风，RVC 模型在手机本地推理；QQ、微信、游戏照常打开，对方听到的就是新声音。</p>
+      <p class="win-lead only-win"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5l7.5-1v7H3v-6zm0 13l7.5 1v-7H3v6zm8.5 1.1L21 21v-8.5h-9.5v7.1zm0-15.2v7.1H21V3l-9.5 1.4z"/></svg><span data-i18n="win.lead">你在用 Windows 电脑：MicMask 电脑版和手机互传声音——手机当电脑麦克风，或把电脑上的变声发到手机。下面直接下载电脑版。</span></p>
       <div class="cta">
-        <a class="btn" href="https://github.com/Taocrypt/MicMask/releases/latest" target="_blank" rel="noopener" data-dl>
+        <a class="btn only-win" href="#desktop" data-desk-jump>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M5 21h14"/></svg>
+          <span data-i18n="cta.win">下载电脑版（Windows）</span>
+        </a>
+        <a class="btn not-win" href="https://github.com/Taocrypt/MicMask/releases/latest" target="_blank" rel="noopener" data-dl>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M5 21h14"/></svg>
           <span data-i18n="cta.apk">下载 APK</span>
+        </a>
+        <a class="btn ghost only-win" href="https://github.com/Taocrypt/MicMask/releases/latest" target="_blank" rel="noopener" data-dl>
+          <span data-i18n="cta.apkPhone">手机版 APK</span>
         </a>
         <a class="btn ghost gh" href="https://github.com/Taocrypt/MicMask" target="_blank" rel="noopener">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
           GitHub
         </a>
       </div>
-      <div class="chan" role="radiogroup" aria-label="下载版本" data-i18n-attr="aria-label:chan.aria">
+      <div class="chan not-win" role="radiogroup" aria-label="下载版本" data-i18n-attr="aria-label:chan.aria">
         <button type="button" role="radio" aria-checked="true" data-chan="stable" data-i18n="chan.stable">正式版</button><button type="button" role="radio" aria-checked="false" data-chan="beta" data-i18n="chan.beta">测试版</button>
       </div>
-      <p class="cta-note chan-tip" data-chan-tip="stable" data-i18n="chan.tipStable">推荐大多数人使用，经过完整测试。</p>
-      <p class="cta-note chan-tip is-beta" data-chan-tip="beta" hidden data-i18n="chan.tipBeta">测试版有最新功能，但可能不稳定，没有在所有机型上测过。装上后 App 会默认接收测试版更新，可在设置里切回正式版。遇到问题请导出日志反馈。</p>
+      <p class="cta-note chan-tip not-win" data-chan-tip="stable" data-i18n="chan.tipStable">推荐大多数人使用，经过完整测试。</p>
+      <p class="cta-note chan-tip is-beta not-win" data-chan-tip="beta" hidden data-i18n="chan.tipBeta">测试版有最新功能，但可能不稳定，没有在所有机型上测过。装上后 App 会默认接收测试版更新，可在设置里切回正式版。遇到问题请导出日志反馈。</p>
       <p class="cta-note dl-status" aria-live="polite" hidden></p>
-      <p class="cta-note" data-i18n="hero.note">64 位 Android 8.0+ · 无需 ROOT · 不用虚拟机</p>
+      <p class="cta-note not-win" data-i18n="hero.note">64 位 Android 8.0+ · 无需 ROOT · 不用虚拟机</p>
+      <p class="cta-note only-win"><span data-i18n="hero.noteWin">电脑版：Windows 10 / 11 64 位 · 配合手机 MicMask 使用 · 测试版</span> · <a class="link" href="?platform=phone" data-plat="phone" data-i18n="plat.toPhone">看手机版</a></p>
     </div>
 
     <div class="stage" aria-hidden="true">
@@ -735,6 +798,49 @@ footer .brand .mark svg { width: 13px; height: 13px; }
         <div class="need-a"><span data-i18n="fl.pause">暂停</span><span data-i18n="fl.resume">继续</span></div>
       </div>
     </div>
+  </div>
+</section>
+
+
+<!-- ============ desktop（Windows 电脑版；Windows 访客紧跟首屏，其它访客由脚本挪到常见问题前） ============ -->
+<section id="desktop" class="pt0">
+  <div class="wrap">
+    <p class="kicker" data-i18n="dk.k">电脑版</p>
+    <h2 data-i18n="dk.h">MicMask 电脑版（Windows）</h2>
+    <p class="sub" data-i18n="dk.sub">和手机上的 MicMask 互传声音：手机当电脑麦克风（配合 VB-CABLE），或把电脑的声音——麦克风、RVC / w-okada 变声后的输出——发到手机，再注入 QQ / 微信 / 游戏。同一 Wi-Fi、USB、热点、异地组网都能连，全程加密。</p>
+    <div class="desk-grid">
+      <div class="desk-card" id="desk-dl" aria-live="polite">
+        <div class="desk-ver"><b id="desk-ver" data-i18n="dk.loading">正在读取最新版本…</b><i id="desk-pre" hidden data-i18n="dk.pre">测试版</i><span id="desk-date"></span></div>
+        <div class="desk-btns">
+          <a class="btn" id="desk-msi" href="https://github.com/Taocrypt/MicMask/releases?q=win-v&amp;expanded=true" target="_blank" rel="noopener">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M5 21h14"/></svg>
+            <span data-i18n="dk.msi">下载 MSI（推荐）</span><small id="desk-msi-size"></small>
+          </a>
+          <a class="btn ghost" id="desk-exe" href="https://github.com/Taocrypt/MicMask/releases?q=win-v&amp;expanded=true" target="_blank" rel="noopener"><span data-i18n="dk.exe">EXE 安装包</span><small id="desk-exe-size"></small></a>
+        </div>
+        <p class="cta-note" id="desk-st" hidden></p>
+        <details class="desk-sha" id="desk-sha-box" hidden>
+          <summary data-i18n="dk.sha">SHA-256 校验值</summary>
+          <div id="desk-sha"></div>
+          <p data-i18n="dk.shaHow">核对方法：PowerShell 里运行 <code>Get-FileHash 文件名 -Algorithm SHA256</code>，和这里的值一致即文件完整。</p>
+        </details>
+        <p class="desk-teaser" data-i18n="dk.all"><a href="https://github.com/Taocrypt/MicMask/releases?q=win-v&amp;expanded=true" target="_blank" rel="noopener">全部电脑版版本与更新说明</a> · 电脑版标签以 win-v 开头，目前都是测试版。</p>
+      </div>
+      <div class="desk-card">
+        <h3 data-i18n="dk.reqH">系统要求</h3>
+        <ul>
+          <li data-i18n="dk.req1">Windows 10 / 11 64 位（x64）</li>
+          <li data-i18n="dk.req2">「按应用抓声音」（直接抓 RVC 等程序的输出）需要 Windows 10 2004（19041）或更新</li>
+          <li data-i18n="dk.req3">手机端：MicMask 2.1 测试版及以上（「传音」页）</li>
+          <li data-i18n="dk.req4">安装包暂未代码签名：首次运行如出现 SmartScreen「未知发布者」，点「更多信息」→「仍要运行」</li>
+        </ul>
+        <h3 data-i18n="dk.vbH">VB-CABLE（虚拟麦克风）</h3>
+        <p data-i18n="dk.vb">要把手机的声音当成电脑麦克风，需要 VB-CABLE：MicMask 把声音播放到「CABLE Input」，聊天 / 游戏里把麦克风选成「CABLE Output」。安装包里原样附带 VB-Audio 官方驱动包，在电脑版「传音」页点「一键安装」即可（需要管理员权限，装完重启电脑）。VB-CABLE 是 VB-Audio Software 的捐赠软件，欢迎到 <a href="https://vb-cable.com" target="_blank" rel="noopener">vb-cable.com</a> 支持作者。</p>
+        <p><a href="/desktop/manual" data-i18n="dk.manual">电脑版使用说明 →</a></p>
+      </div>
+    </div>
+    <p class="desk-teaser not-win" data-i18n="dk.teaser">在 Windows 电脑上打开本页，首屏会直接显示电脑版下载。</p>
+    <p class="desk-teaser only-win"><span data-i18n="dk.isWin">已按你的系统（Windows）显示电脑版。</span> <a class="link" href="?platform=phone" data-plat="phone" data-i18n="plat.toPhone">看手机版</a></p>
   </div>
 </section>
 
@@ -1006,6 +1112,33 @@ footer .brand .mark svg { width: 13px; height: 13px; }
     "nav.privacy": "Privacy",
     "nav.faq": "FAQ",
     "nav.download": "Download",
+    "nav.dlWin": "Download for Windows",
+    "nav.desktop": "Windows",
+    "win.lead": "You’re on Windows: MicMask for Windows streams audio to and from the MicMask phone app — use your phone as the PC’s microphone, or send your PC’s changed voice to the phone. Download it right below.",
+    "cta.win": "Download for Windows",
+    "cta.apkPhone": "Android APK",
+    "hero.noteWin": "Windows 10 / 11 64-bit · works with the MicMask phone app · pre-release",
+    "plat.toPhone": "Show the phone version",
+    "dk.k": "Windows",
+    "dk.h": "MicMask for Windows",
+    "dk.sub": "Streams audio to and from MicMask on your phone: use the phone as your PC’s microphone (with VB-CABLE), or send your PC’s audio — your microphone, or the output of RVC / w-okada voice changers — to the phone, which injects it into QQ, WeChat or games. Works over the same Wi-Fi, USB, hotspot or a mesh VPN, always encrypted.",
+    "dk.loading": "Loading the latest version…",
+    "dk.pre": "Pre-release",
+    "dk.msi": "Download MSI (recommended)",
+    "dk.exe": "EXE installer",
+    "dk.sha": "SHA-256 checksums",
+    "dk.shaHow": "To verify, run <code>Get-FileHash file-name -Algorithm SHA256</code> in PowerShell and compare with the value here.",
+    "dk.all": "<a href=\"https://github.com/Taocrypt/MicMask/releases?q=win-v&amp;expanded=true\" target=\"_blank\" rel=\"noopener\">All Windows versions and release notes</a> · Windows tags start with win-v; all of them are pre-releases for now.",
+    "dk.reqH": "System requirements",
+    "dk.req1": "Windows 10 / 11, 64-bit (x64)",
+    "dk.req2": "Per-app capture (grabbing the output of RVC and similar apps directly) needs Windows 10 2004 (build 19041) or later",
+    "dk.req3": "On the phone: MicMask 2.1 pre-release or later (Stream page)",
+    "dk.req4": "The installer isn’t code-signed yet: if SmartScreen shows “Unknown publisher” on first run, click “More info” → “Run anyway”",
+    "dk.vbH": "VB-CABLE (virtual microphone)",
+    "dk.vb": "To use your phone’s audio as the PC’s microphone you need VB-CABLE: MicMask plays audio into “CABLE Input”, and in your chat app or game you pick “CABLE Output” as the microphone. The installer includes VB-Audio’s official, unmodified driver pack — click “Install” on the Stream page of MicMask for Windows (needs administrator rights; restart afterwards). VB-CABLE is donationware by VB-Audio Software; please support the author at <a href=\"https://vb-cable.com\" target=\"_blank\" rel=\"noopener\">vb-cable.com</a>.",
+    "dk.manual": "MicMask for Windows manual →",
+    "dk.teaser": "Open this page on a Windows PC and the Windows download shows up first.",
+    "dk.isWin": "Showing the Windows version for your system.",
     "hero.eyebrow": "Free &amp; open source · <span class=\"mm-ver\">2.0.0</span> <span class=\"mm-chan\">stable</span>",
     "hero.h1": "Swap your voice<br><span class=\"shine\">in real time</span>",
     "hero.lead": "A native real-time AI voice changer for Android. MicMask uses Shizuku to feed your changed voice straight into the system microphone, while RVC voice models run right on your phone. Open QQ, WeChat or your game as usual — the other side hears your new voice.",
@@ -1153,13 +1286,15 @@ footer .brand .mark svg { width: 13px; height: 13px; }
           noSpon: "还没有赞助者。", first: "成为第一位赞助者", sponFail: "赞助名单暂时无法加载，请稍后再试。",
           anon: "匿名赞助者", expired: "已过期", langAria: "语言 / Language",
           relFail: "更新日志暂时无法加载，可以到 GitHub 查看。", pre: "测试版", chStable: "正式版", chPre: "测试版", spSum: "{0} 位赞助者 · 累计 {1}，谢谢你们！", spAll: "全部赞助者（当前 {0} 位 · 历史 {1} 位）", noCur: "暂时没有在期的赞助", commits: "提交 {0} 次", ctTag: "贡献者", ctSum: "{0} 位贡献者，谢谢你们！",
-          dlProbe: "正在测速，挑最快的下载线路…", dlGo: "开始下载 {0}", dlFail: "直链暂时连不上，已打开 GitHub 发布页。" },
+          dlProbe: "正在测速，挑最快的下载线路…", dlGo: "开始下载 {0}", dlFail: "直链暂时连不上，已打开 GitHub 发布页。",
+          dkFail: "暂时读不到电脑版版本信息，点按钮会打开 GitHub 发布页（标签 win-v 开头）。", dkNone: "电脑版还没有发布。", dkNoSha: "这一版没有提供校验值。" },
     en: { manualFail: 'Couldn’t load the manual. You can <a class="link" href="{0}" target="_blank" rel="noopener">read it on GitHub</a> instead.',
           toc: "Contents", tocAria: "Manual contents", more: "Show full manual", less: "Show less", shotAlt: "MicMask screenshot {0}",
           noSpon: "No sponsors yet.", first: "Be the first sponsor", sponFail: "Couldn’t load the sponsor list. Please try again later.",
           anon: "Anonymous sponsor", expired: "Expired", langAria: "Language / 语言",
           relFail: "Couldn’t load the changelog. You can read it on GitHub.", pre: "Pre-release", chStable: "stable", chPre: "pre-release", spSum: "{0} sponsors · {1} in total. Thank you!", spAll: "All sponsors ({0} current · {1} past)", noCur: "No active sponsorships right now", commits: "{0} commits", ctTag: "Contributor", ctSum: "{0} contributors, thank you!",
-          dlProbe: "Testing mirrors to pick the fastest download…", dlGo: "Downloading via {0}", dlFail: "Direct download is unreachable right now, so we opened the GitHub release page." }
+          dlProbe: "Testing mirrors to pick the fastest download…", dlGo: "Downloading via {0}", dlFail: "Direct download is unreachable right now, so we opened the GitHub release page.",
+          dkFail: "Couldn’t load the Windows version info. The buttons open the GitHub releases page (tags starting with win-v).", dkNone: "MicMask for Windows hasn’t been released yet.", dkNoSha: "No checksums were published for this version." }
   };
   var ZH = {}, listeners = [], cur = "zh";
   var nodes = document.querySelectorAll("[data-i18n]");
@@ -1791,7 +1926,7 @@ footer .brand .mark svg { width: 13px; height: 13px; }
     if (caches[ch]) return caches[ch];
     var api = ch === "beta"
       ? json("https://api.github.com/repos/Taocrypt/MicMask/releases?per_page=10", 6000).then(function (arr) {
-          var r = (arr || []).filter(function (x) { return !x.draft && x.tag_name !== "update-feed"; })[0];
+          var r = (arr || []).filter(function (x) { return !x.draft && x.tag_name !== "update-feed" && !/^(win-v|ts-plugin-v)/.test(x.tag_name); })[0];
           var x = r && apkOf(r.assets, "browser_download_url"); if (!x) throw 0; x.ver = r.tag_name; return x; })
       : json("https://api.github.com/repos/Taocrypt/MicMask/releases/latest", 6000).then(function (j) { var x = apkOf(j.assets, "browser_download_url"); if (!x) throw 0; x.ver = j.tag_name; return x; });
     var feedUrl = ch === "beta" ? BETA_JSON : UPDATE_JSON;
@@ -1911,7 +2046,7 @@ footer .brand .mark svg { width: 13px; height: 13px; }
     return fetch("https://api.github.com/repos/Taocrypt/MicMask/releases?per_page=10", { headers: { Accept: "application/vnd.github.html+json" } })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (a) {
-        var l = a.filter(function (r) { return !r.draft && r.tag_name !== "update-feed"; }).slice(0, 3)
+        var l = a.filter(function (r) { return !r.draft && r.tag_name !== "update-feed" && !/^(win-v|ts-plugin-v)/.test(r.tag_name); }).slice(0, 3)
           .map(function (r) { return { tag: r.tag_name, date: day(r.published_at), pre: r.prerelease, html: r.body_html || "" }; });
         if (!l.length) throw new Error("empty");
         return l;
@@ -1931,6 +2066,118 @@ footer .brand .mark svg { width: 13px; height: 13px; }
     });
   }
   viaApi().catch(viaFeed).then(function (l) { data = l; }, function () { data = []; }).then(render);
+})();
+</script>
+<script>
+/* 电脑版下载：GitHub API 取 win-v 开头的最新发布（MSI / EXE、大小、SHA-256 取 API 的 digest，没有就读 SHA256SUMS.txt）；
+   API 不通时读 update-feed/win-beta.json（镜像）。按钮点击与手机 APK 一样：直连与镜像测速，选最快的线路下载。
+   非 Windows 访客把本节挪到常见问题前（首屏留给手机版） */
+(function () {
+  var sec = document.getElementById("desktop");
+  if (!sec) return;
+  var plat = window.__MM_PLATFORM || "phone";
+  if (plat !== "win") { var faq = document.getElementById("faq"); if (faq) faq.parentNode.insertBefore(sec, faq); }
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest && e.target.closest("[data-plat]");
+    if (!a) return;
+    e.preventDefault();
+    try { localStorage.setItem("micmask-platform", a.getAttribute("data-plat")); } catch (x) {}
+    location.href = location.pathname + location.hash;
+  });
+  var T = function (k, a) { return window.MMI18N ? window.MMI18N.t(k, a) : k; };
+  var REL = "https://github.com/Taocrypt/MicMask/releases";
+  var FEED = REL + "/download/update-feed/win-beta.json";
+  var MIRRORS = ["https://gh-proxy.com", "https://fastgit.cc", "https://ghfile.geekertao.top", "https://tvv.tw", "https://git.yylx.win"];
+  function mu(b, u) { return b ? b.replace(/\/+$/, "") + "/" + u : u; }
+  function host(b) { try { return b ? new URL(b).host : "GitHub"; } catch (e) { return b; } }
+  function timeout(ms) { return new Promise(function (_, rej) { setTimeout(function () { rej(new Error("timeout")); }, ms); }); }
+  function get(u, ms, asText) { return Promise.race([fetch(u, { cache: "no-store" }).then(function (r) { if (!r.ok) throw new Error(r.status); return asText ? r.text() : r.json(); }), timeout(ms)]); }
+  function any(ps) { return new Promise(function (ok, no) { var n = ps.length; if (!n) no(); ps.forEach(function (p) { p.then(ok, function () { if (--n === 0) no(new Error("all failed")); }); }); }); }
+  function $(id) { return document.getElementById(id); }
+  function mb(n) { return n > 0 ? (n / 1048576).toFixed(1) + " MB" : ""; }
+  function pick(list) {
+    var msi = list.filter(function (a) { return /\.msi$/i.test(a.name); })[0];
+    var exe = list.filter(function (a) { return /\.exe$/i.test(a.name); })[0];
+    var sums = list.filter(function (a) { return /^SHA256SUMS\.txt$/i.test(a.name); })[0];
+    return { msi: msi, exe: exe, sums: sums };
+  }
+  function viaApi() {
+    return get("https://api.github.com/repos/Taocrypt/MicMask/releases?per_page=30", 7000).then(function (arr) {
+      var r = (arr || []).filter(function (x) { return !x.draft && /^win-v/.test(x.tag_name); })
+        .sort(function (a, b) { return String(b.published_at).localeCompare(String(a.published_at)); })[0];
+      if (!r) return null;
+      var as = (r.assets || []).map(function (a) { return { name: a.name, url: a.browser_download_url, size: a.size, sha: /^sha256:/.test(a.digest || "") ? a.digest.slice(7) : "" }; });
+      return { tag: r.tag_name, pre: r.prerelease, date: String(r.published_at || "").slice(0, 10), assets: as };
+    });
+  }
+  function viaFeed() {
+    return any(MIRRORS.map(function (m) {
+      return get(mu(m, FEED), 8000).then(function (j) {
+        if (!j || !/^win-v/.test(j.tag || "")) throw 0;
+        return { tag: j.tag, pre: /(alpha|beta|rc|dev)/i.test(j.version || ""), date: String(j.published_at || "").slice(0, 10), mirror: m,
+          assets: (j.assets || []).map(function (a) { return { name: a.name, url: a.url, size: a.size, sha: "" }; }) };
+      });
+    }));
+  }
+  /* SHA256SUMS.txt：GitHub 下载地址不允许网页跨域读，经镜像读（镜像只是转发，值与 Release 一致；页面也同时给出 GitHub 链接） */
+  function sumsOf(rel, f) {
+    if (!f.sums) return Promise.resolve({});
+    return any(MIRRORS.map(function (m) { return get(mu(m, f.sums.url), 8000, true); })).then(function (t) {
+      var o = {};
+      String(t).split(/\r?\n/).forEach(function (l) { var p = l.trim().split(/\s+/); if (p.length >= 2 && /^[0-9a-f]{64}$/i.test(p[0])) o[p[p.length - 1].replace(/^\*/, "")] = p[0].toLowerCase(); });
+      return o;
+    }).catch(function () { return {}; });
+  }
+  var cur = null;
+  function render() {
+    var st = $("desk-st");
+    if (cur === null) return;
+    if (cur === false) { $("desk-ver").textContent = ""; st.hidden = false; st.textContent = T("dkFail"); return; }
+    if (!cur) { $("desk-ver").textContent = ""; st.hidden = false; st.textContent = T("dkNone"); return; }
+    $("desk-ver").removeAttribute("data-i18n");
+    $("desk-ver").textContent = "v" + cur.tag.replace(/^win-v/, "");
+    $("desk-pre").hidden = !cur.pre;
+    $("desk-date").textContent = cur.date;
+    var f = pick(cur.assets);
+    if (f.msi) { $("desk-msi").href = f.msi.url; $("desk-msi").setAttribute("data-desk-url", f.msi.url); $("desk-msi-size").textContent = mb(f.msi.size); }
+    if (f.exe) { $("desk-exe").href = f.exe.url; $("desk-exe").setAttribute("data-desk-url", f.exe.url); $("desk-exe-size").textContent = mb(f.exe.size); }
+    var box = $("desk-sha"), shaBox = $("desk-sha-box");
+    function fill(map) {
+      var rows = [f.msi, f.exe].filter(Boolean).map(function (a) { return { n: a.name, h: a.sha || map[a.name] || "" }; }).filter(function (r) { return r.h; });
+      shaBox.hidden = false;
+      box.innerHTML = rows.length ? rows.map(function (r) { return "<code><b>" + r.n.replace(/[<&]/g, "") + "</b><br>" + r.h + "</code>"; }).join("") : "<p>" + T("dkNoSha") + "</p>";
+    }
+    var have = [f.msi, f.exe].filter(Boolean).every(function (a) { return a.sha; });
+    if (have) fill({}); else sumsOf(cur, f).then(fill);
+  }
+  viaApi().then(function (r) { return r || 0; }, function () { return viaFeed(); })
+    .then(function (r) { cur = r; render(); }, function () { cur = false; render(); });
+  if (window.MMI18N) window.MMI18N.onChange(function () { if (cur !== null) render(); });
+  /* 点击下载：直连与镜像测速（测的是 update-feed 小文件的连通与延迟），选最快的线路 */
+  function probe(b) {
+    var t0 = performance.now();
+    var req = b ? fetch(mu(b, FEED), { cache: "no-store" }).then(function (r) { if (!r.ok) throw 0; return r.text(); }) : fetch(FEED, { cache: "no-store", mode: "no-cors" });
+    return Promise.race([req, timeout(5000)]).then(function () { return { b: b, ms: performance.now() - t0 }; });
+  }
+  function best() {
+    return Promise.all([null].concat(MIRRORS).map(function (b) { return probe(b).catch(function () { return null; }); })).then(function (rs) {
+      rs = rs.filter(Boolean).sort(function (x, y) { return x.ms - y.ms; });
+      var d = rs.filter(function (r) { return r.b === null; })[0];
+      if (d && rs.length && d.ms <= rs[0].ms * 1.5 + 150) return null;
+      return rs.length ? rs[0].b : null;
+    });
+  }
+  var busy = false;
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest && e.target.closest("[data-desk-url]");
+    if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
+    e.preventDefault();
+    if (busy) return; busy = true;
+    var st = $("desk-st"); st.hidden = false; st.textContent = T("dlProbe");
+    best().then(function (b) { st.textContent = T("dlGo", host(b)); location.href = mu(b, a.getAttribute("data-desk-url")); })
+      .catch(function () { location.href = a.getAttribute("data-desk-url"); })
+      .then(function () { busy = false; setTimeout(function () { st.hidden = true; }, 8000); });
+  });
 })();
 </script>
 </body>
