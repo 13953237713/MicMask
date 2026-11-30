@@ -103,7 +103,8 @@ android {
     }
     // 远程连接（Tailscale，实验，第 5 轮）：插件的 Kotlin 加载器 + 与传音协议的适配层（plugins/tailscale/kotlin，与电脑版共用同一份源码）；
     // 插件库本身（.so）在线下载、不打包进 APK
-    sourceSets["main"].java.srcDir("${rootProject.projectDir}/plugins/tailscale/kotlin")
+    // AGP 内置 Kotlin 不编译 java 源目录里的 .kt：必须加到 kotlin 源目录（第 5 轮只在 bt 副本里把文件复制进 app/src 编译过，CI 才暴露）
+    sourceSets["main"].kotlin.srcDir("${rootProject.projectDir}/plugins/tailscale/kotlin")
 }
 
 dependencies {
