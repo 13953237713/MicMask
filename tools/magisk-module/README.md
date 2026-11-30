@@ -1,4 +1,6 @@
-# MicMask 系统权限模块（Magisk / KernelSU / APatch）
+# MicMask 模块：系统权限 + 进程内供音（Magisk / KernelSU / APatch）
+
+> 2.0 起同一个模块（id 仍是 `micmask_privapp`，覆盖升级即可）多了 **进程内供音（Zygisk，arm64）**，见文末。
 
 给 **已 ROOT、但 shell 没有 `MODIFY_AUDIO_ROUTING`** 的机型用（例如部分小米 Android 11：
 日志里 Shizuku / ROOT 模式报「当前 ROM 的 shell 没有 MODIFY_AUDIO_ROUTING 权限」）。
@@ -53,3 +55,28 @@ zip 里 **不含 APK**。刷入时 `customize.sh` 会用 `pm path` 找到手机�
 `META-INF` 安装入口与 `system/product/etc/permissions` 的目录结构参照
 [VirtuMic](https://github.com/IndiTheo/VirtuMic) 的 `systemless-overlay-module`（MIT License，
 Copyright (c) 2026 IndiTheo and IndiDevs），详见仓库根目录 `NOTICE.md`。
+
+## 进程内供音（Zygisk，模块 2.0）
+
+不走 AudioPolicy 注入：只在你勾选的应用（白名单）进程里，用 Zygisk 加载一个小后端，hook 录音读取，
+把 MicMask 变声后的声音直接填进它读到的录音数据。适合 AudioPolicy 注入被系统/游戏接管、串道、并发录音被静音的机型。
+
+- 需要管理器开启 Zygisk：Magisk 的 Zygisk；KernelSU / APatch 装 Zygisk Next（或同类实现）。只支持 arm64，Android 10–16。
+- 重启后打开 MicMask →「设置 → 运行模式」：出现「进程内供音（模块）」（首次检测到自动开启），再点「进程内供音目标应用」勾选应用（默认不选任何应用）。
+  **已在运行的应用要重启后才会加载**。白名单为空、Zygisk 没生效、共享通道打不开时，变声自动回退 AudioPolicy 注入并在日志写明原因。
+- 勾选游戏会提示反作弊风险：进程内供音会把代码加载进游戏进程。
+
+### 原理
+
+| 部分 | 作用 |
+| --- | --- |
+| `post-fs-data.sh` | 开机早期建 `/dev/micmask/{pcm,stat,targets.txt,status}`，打 SELinux 标签 `micmask_shm` |
+| `sepolicy.rule` | `micmask_shm`（`mlstrustedobject`）：zygote / 应用 / shell 可读写映射，magisk / su / ksu 三个 root 域各一行 |
+| `service.sh` | 每 3 s 把白名单同步到 `/data/adb/micmask/`（重启后还原）与模块目录（loader 的回退副本） |
+| `zygisk/arm64-v8a.so` | loader：不在白名单立即卸载；MicMask 自身只设环境变量 `MICMASK_ZYGISK`；白名单进程 mmap 共享通道后关 fd、按 fd 加载后端 |
+| `lib/arm64-v8a/libmicmask_zyg.so` | 后端：ShadowHook hook `AudioRecord::read`（必做）、AAudio、OpenSL ES（尽力）；心跳超过 500 ms 或供音关闭时放行真麦 |
+| `native/` | 上述源码；`prepare_deps.py` 按 `deps.lock.json` 固定 sha256 下载 ShadowHook v2.0.1 与 `zygisk.hpp` |
+| `licenses/` | ShadowHook（MIT）、zygisk.hpp（ISC）、GlassMic（GPL-3.0，结构参考与改写来源） |
+
+写入端在 MicMask 注入服务里（Shizuku / ROOT 的 shell 进程，或系统权限模式的 App 进程），经 JNI 写共享内存，
+所以进程内供音不需要 `MODIFY_AUDIO_ROUTING`。编译：`bash tools/magisk-module/build.sh`（需要 NDK；CI 里 `MM_REQUIRE_ZYGISK=1`）。

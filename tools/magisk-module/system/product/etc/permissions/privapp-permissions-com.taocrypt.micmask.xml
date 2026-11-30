@@ -4,11 +4,12 @@
   结构参照 VirtuMic systemless-overlay-module（MIT，见 NOTICE.md）。
   注意：这里必须覆盖 MicMask 清单里申请的全部 signature|privileged 权限，
   否则 ro.control_privapp_permissions=enforce 的机型开机时 system_server 会报错（可能卡开机）。
-  当前清单里的特权权限只有这两个；以后给 App 加特权权限时要同步加到这里。
+  当前清单里的特权权限是下面三个（BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION 只有 Android 16+ 才有，旧系统不认识会忽略）；以后给 App 加特权权限时要同步加到这里。
 -->
 <permissions>
     <privapp-permissions package="com.taocrypt.micmask">
         <permission name="android.permission.MODIFY_AUDIO_ROUTING"/>
         <permission name="android.permission.CAPTURE_AUDIO_OUTPUT"/>
+        <permission name="android.permission.BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION"/>
     </privapp-permissions>
 </permissions>

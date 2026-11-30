@@ -1,0 +1,8 @@
+{
+  "zygisk_commit": "7bb941ac8edfcffd1d23761e401c45ca95409dc1",
+  "shadowhook_tag": "v2.0.1",
+  "sha256": {
+    "zygisk.hpp": "fc6523882c0f8659b4fcd1e04ffb07d3a948090e5a8c08817af6e2b506a078d0",
+    "shadowhook.tar.gz": "77b954483cee4eead5f2ab4571b19d00c5bfa6db1b656e62a3dc7c136a14aedb"
+  }
+}

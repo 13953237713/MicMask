@@ -247,6 +247,7 @@ fun V2App(vm: MainViewModel) {
                     "tts" -> SubPage(tr("文字转语音"), { sub = null }) { TtsPage(vm, st) }
                     "file" -> SubPage(tr("文件变声"), { sub = null }) { FilePage(vm, st) }
                     "whitelist" -> SubPage(tr("目标应用"), { sub = null }) { WhitelistPage(vm) }
+                    "zygtargets" -> SubPage(tr("进程内供音目标应用"), { sub = null }) { WhitelistPage(vm, zyg = true) }
                     "theme" -> SubPage(tr("外观"), { sub = null }) { ThemePage(ui) }
                     "about" -> SubPage(tr("关于"), { sub = null }) { AboutPage(vm, { sub = "logs" }, { sub = "mirrors" }, { sub = "disclaimer" }, { sub = "refs" }, { sub = "privacy" }, { sub = "feedback" }) }
                     "disclaimer" -> SubPage(tr("免责声明"), { sub = "about" }) { DisclaimerPage() }
@@ -1709,8 +1710,9 @@ private fun LazyListScope.settingsPage(vm: MainViewModel, st: UiState, open: (St
     item {
         var f by rememberFold("mode")
         Column {
-            FoldTitle("mode", tr("运行模式"), if (st.privMode) tr("系统权限实时") else if (st.speakerMode) tr("普通模式（录播）") else tr("Shizuku 实时"), f) { f = it }
-            if (!f) PermModeCard(vm, st)
+            FoldTitle("mode", tr("运行模式"), (if (st.privMode) tr("系统权限实时") else if (st.speakerMode) tr("普通模式（录播）") else tr("Shizuku 实时")) +
+                (if (st.zygMode && st.zygAvail && st.zygTargets.isNotEmpty()) tr(" · 进程内供音") else ""), f) { f = it }
+            if (!f) PermModeCard(vm, st, open)
         }
     }
     item {
@@ -1932,14 +1934,15 @@ fun Fader(label: String, value: Float, text: String? = null, reset: Float? = nul
 
 // ------------------------------------------------------------------ 白名单选择
 
-private class AppInfo(val pkg: String, val label: String, val icon: ImageBitmap?, val installed: Long, val system: Boolean)
+private class AppInfo(val pkg: String, val label: String, val icon: ImageBitmap?, val installed: Long, val system: Boolean, val game: Boolean = false)
 
 @Composable
-private fun WhitelistPage(vm: MainViewModel) {
+private fun WhitelistPage(vm: MainViewModel, zyg: Boolean = false) {
     val ctx = LocalContext.current
     val prefs = remember { Prefs.main(ctx) }
     var all by remember { mutableStateOf<List<AppInfo>?>(null) }
-    var sel by remember { mutableStateOf(vm.whitelist()) }
+    // zyg=true：进程内供音的白名单（模块 Zygisk 只在这些应用里加载），与 AudioPolicy 的目标应用分开
+    var sel by remember { mutableStateOf(if (zyg) vm.zygTargets() else vm.whitelist()) }
     var q by remember { mutableStateOf("") }
     // 排序：0=名称（默认） 1=安装时间（新→旧）；记住上次选择（新键 wlSort2，旧 wlSort 的 0/1 含义相反，弃用）
     var sort by remember { mutableStateOf(prefs.getInt("wlSort2", 0)) }
@@ -1959,7 +1962,8 @@ private fun WhitelistPage(vm: MainViewModel) {
                 // 默认只列有桌面图标的用户应用；勾选「系统应用」后列出全部（含系统、无图标的），已选中的始终保留
                 AppInfo(pi.packageName, ai.loadLabel(pm).toString(),
                     runCatching { ai.loadIcon(pm).toBitmap(96, 96).asImageBitmap() }.getOrNull(),
-                    pi.firstInstallTime, sys || pi.packageName !in launchable)
+                    pi.firstInstallTime, sys || pi.packageName !in launchable,
+                    @Suppress("DEPRECATION") (ai.category == android.content.pm.ApplicationInfo.CATEGORY_GAME || (ai.flags and android.content.pm.ApplicationInfo.FLAG_IS_GAME) != 0))
             }
         }
     }
@@ -2002,6 +2006,8 @@ private fun WhitelistPage(vm: MainViewModel) {
                     (q.isBlank() || it.label.contains(q, true) || it.pkg.contains(q, true)) }
                 .sortedWith(compareBy<AppInfo> { it.pkg !in sel }.then(byOrder))
             val fmt = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA) }
+            if (zyg) Text(tr("进程内供音只在勾选的应用里加载（默认不选任何应用）。已在运行的应用需重启后生效；游戏的反作弊可能检测到进程内加载的代码。"),
+                fontSize = 12.sp, color = Summary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             Text(tr("{0} 个应用", list.size) + if (sel.isNotEmpty()) tr(" · 已选 {0} 个置顶", sel.size) else "", fontSize = 12.sp, color = Summary,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
             LazyColumn(Modifier.weight(1f)) {
@@ -2010,12 +2016,17 @@ private fun WhitelistPage(vm: MainViewModel) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (a.icon != null) Image(a.icon, null, Modifier.size(40.dp)) else Spacer(Modifier.size(40.dp))
                         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                            Text(a.label + if (a.system) tr(" · 系统") else "", fontWeight = FontWeight.Medium)
+                            Text(a.label + (if (a.system) tr(" · 系统") else "") + (if (zyg && a.game) tr(" · 游戏（反作弊风险）") else ""), fontWeight = FontWeight.Medium)
                             Text("${a.pkg} · ${fmt.format(java.util.Date(a.installed))}", fontSize = 11.sp, color = Summary, maxLines = 1)
                         }
                         Checkbox(state = ToggleableState(on), onClick = {
                             sel = if (!on) sel + a.pkg else sel - a.pkg
-                            vm.setWhitelist(sel)
+                            if (zyg) {
+                                vm.setZygTargets(sel)
+                                // 游戏：进程内供音会把代码加载进它的进程，反作弊可能检测到
+                                if (!on && a.game) android.widget.Toast.makeText(ctx, tr("{0} 是游戏：进程内供音会把代码加载进游戏进程，可能被反作弊检测，请自行斟酌", a.label), android.widget.Toast.LENGTH_LONG).show()
+                                else if (!on) vm.toast(tr("已加入；若该应用正在运行，需重启它才生效"))
+                            } else vm.setWhitelist(sel)
                         })
                     }
                 }
@@ -2090,7 +2101,7 @@ private fun Mim3Page(vm: MainViewModel, st: UiState) {
 
 /** 设置页「权限模式」：Shizuku（实时注入）/ 普通（扬声器外放）两个卡片按钮，底部描述随所选模式变化 */
 @Composable
-private fun PermModeCard(vm: MainViewModel, st: UiState) {
+private fun PermModeCard(vm: MainViewModel, st: UiState, open: (String) -> Unit) {
     val primary = MiuixTheme.colorScheme.primary
     // 授权状态变化后 refreshInjectState 会更新 qqShizuku / speakerMode，以此作为 key 重新读取
     val permitted = remember(st.qqShizuku, st.speakerMode, st.forceNormal, st.rootMode, st.privMode) { com.taocrypt.micmask.inject.MicInjector.shizukuPermitted() }
@@ -2129,5 +2140,20 @@ private fun PermModeCard(vm: MainViewModel, st: UiState) {
         if (st.privAvail) WindowDropdownPreference(items = listOf(tr("关"), tr("开启")), selectedIndex = if (st.privMode) 1 else 0, title = tr("系统权限模式"),
             summary = if (st.liveOn) tr("变声中不可修改，先关闭变声") else if (st.privMode) tr("已开启：App 自带音频路由权限，不需要 Shizuku / Root") else tr("已检测到系统权限，可开启"),
             enabled = !st.liveOn, onSelectedIndexChange = { vm.setPrivMode(it == 1) })
+        // 进程内供音（模块 Zygisk 部分）：检测到模块或用户开过才显示
+        if (st.zygAvail || st.zygMode) {
+            WindowDropdownPreference(items = listOf(tr("关"), tr("开启")), selectedIndex = if (st.zygMode) 1 else 0, title = tr("进程内供音（模块）"),
+                summary = when {
+                    st.liveOn -> tr("变声中不可修改，先关闭变声")
+                    !st.zygAvail -> tr("不可用：") + com.taocrypt.micmask.inject.MicInjector.zygUnavailableWhy()
+                    st.zygMode && st.zygTargets.isEmpty() -> tr("已开启，但还没选目标应用：未选时仍走 AudioPolicy 注入")
+                    st.zygMode -> tr("已开启：变声直接送进所选应用的录音读取，不走 AudioPolicy 注入；不可用时自动回退")
+                    else -> tr("模块已生效，可开启")
+                },
+                enabled = !st.liveOn, onSelectedIndexChange = { vm.setZygMode(it == 1) })
+            if (st.zygMode) ArrowPreference(title = tr("进程内供音目标应用"),
+                summary = if (st.liveOn) tr("变声中不可修改，先关闭变声") else if (st.zygTargets.isEmpty()) tr("未选择（默认空）") else tr("已选 {0} 个应用；已在运行的应用需重启才生效", st.zygTargets.size),
+                enabled = !st.liveOn, onClick = { if (st.liveOn) vm.toast(tr("请先关闭变声，再修改目标应用")) else open("zygtargets") })
+        }
     }
 }

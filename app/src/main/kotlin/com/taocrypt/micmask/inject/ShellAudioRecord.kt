@@ -40,6 +40,9 @@ object ShellAudioRecord {
     /** 系统权限模式（注入服务在 App 进程里）：录音归属用 App 自己的包名；shell/root 进程里为 null，仍用 com.android.shell */
     @Volatile @JvmField var pkgOverride: String? = null
 
+    /** 进程内供音（2.1.1-alpha.16）+ priv-app 宿主：真麦先按隐私敏感录（不被目标应用的录音静音），被静音时注入服务改回 false 重建 */
+    @Volatile @JvmField var privacySensitive: Boolean = false
+
     /** 最近一次创建走的路径：builder / builder-mic / native_setup/apiNN/Np / 失败 */
     @Volatile var lastPath: String = ""
         private set
@@ -62,7 +65,7 @@ object ShellAudioRecord {
                 if (Build.VERSION.SDK_INT >= 31 && ctx != null) runCatching { b.setContext(ctx) }
                 // VOICE_COMMUNICATION / CAMCORDER 默认是「隐私敏感」录音：两路隐私敏感录音并存时系统只给最新启动的一方，
                 // 微信/QQ 通话一开就把我们静音（2.0.0 小米 Android 16 用户日志 observed）。声明非隐私敏感以允许并发录音。
-                if (Build.VERSION.SDK_INT >= 30) runCatching { b.setPrivacySensitive(false) }
+                if (Build.VERSION.SDK_INT >= 30) runCatching { b.setPrivacySensitive(privacySensitive) }
                 b.build()
             }
             val rec = r.getOrNull()

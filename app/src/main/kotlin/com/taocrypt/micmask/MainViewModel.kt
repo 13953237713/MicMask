@@ -203,6 +203,12 @@ data class UiState(
     val privMode: Boolean = false,
     /** App 自身已被授予 MODIFY_AUDIO_ROUTING（装了系统权限模块）；为 false 时界面不显示系统权限模式 */
     val privAvail: Boolean = false,
+    /** 进程内供音（模块 Zygisk 部分）可用：MICMASK_ZYGISK 环境变量 + /dev/micmask 共享通道 */
+    val zygAvail: Boolean = false,
+    /** 用户开启了进程内供音 */
+    val zygMode: Boolean = false,
+    /** 进程内供音的目标应用白名单 */
+    val zygTargets: Set<String> = emptySet(),
     /** 录播（外放模式）：转换中 / 进度 / 结果 */
     val clipBusy: Boolean = false,
     val clipStage: String = "",
@@ -346,6 +352,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (com.taocrypt.micmask.inject.MicInjector.rootMode && !com.taocrypt.micmask.inject.MicInjector.forceNormal && !com.taocrypt.micmask.inject.MicInjector.privMode)
             Thread { com.taocrypt.micmask.inject.MicInjector.checkRoot(); android.os.Handler(android.os.Looper.getMainLooper()).post { refreshInjectState() } }.start()
+        // 进程内供音（模块 Zygisk 部分）：第一次检测到可用自动开启（白名单默认空，选了目标应用才真正生效）；之后以用户选择为准
+        val zygAvail = com.taocrypt.micmask.inject.MicInjector.zygAvailable()
+        if (zygAvail && !prefs.contains("zyg_mode")) {
+            prefs.edit().putBoolean("zyg_mode", true).apply()
+            L.i("检测到 MicMask 模块的进程内供音（Zygisk ${com.taocrypt.micmask.inject.MicInjector.zygiskVersion()}），自动开启；选择目标应用后生效")
+        }
+        com.taocrypt.micmask.inject.MicInjector.zygMode = prefs.getBoolean("zyg_mode", false)
+        com.taocrypt.micmask.inject.MicInjector.zygTargets = prefs.getStringSet("zyg_targets", emptySet())?.toSet() ?: emptySet()
+        if (com.taocrypt.micmask.inject.MicInjector.zygMode && !zygAvail) L.w("进程内供音已开启但不可用：${com.taocrypt.micmask.inject.MicInjector.zygUnavailableWhy()}，变声时回退 AudioPolicy 注入")
+        if (zygAvail) Thread { com.taocrypt.micmask.inject.MicInjector.pushZygTargets()?.let { L.w("进程内供音：同步白名单失败：$it") } }.start()
+        _state.value = _state.value.copy(zygAvail = zygAvail, zygMode = com.taocrypt.micmask.inject.MicInjector.zygMode, zygTargets = com.taocrypt.micmask.inject.MicInjector.zygTargets)
         com.taocrypt.micmask.inject.MicInjector.recCompat = prefs.getBoolean("rec_compat", false)
         com.taocrypt.micmask.inject.MicInjector.loadScope(prefs)
         _state.value = _state.value.copy(forceNormal = com.taocrypt.micmask.inject.MicInjector.forceNormal, rootMode = com.taocrypt.micmask.inject.MicInjector.rootMode,
@@ -2234,6 +2251,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 白名单：已选包名集合（存成逗号分隔，沿用注入目标字段） */
     fun whitelist(): Set<String> = _state.value.qqInjectTarget.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
     fun setWhitelist(pkgs: Set<String>) = setQqInjectTarget(pkgs.sorted().joinToString(","))
+
+    /** 进程内供音开关（设置「运行模式」）；变声中不能改 */
+    fun setZygMode(on: Boolean) {
+        val inj = com.taocrypt.micmask.inject.MicInjector
+        if (inj.liveOn || _state.value.liveOn) { toast(tr("请先关闭变声，再切换模式")); return }
+        if (on && !inj.zygAvailable()) { toast(inj.zygUnavailableWhy()); return }
+        inj.zygMode = on
+        prefs.edit().putBoolean("zyg_mode", on).apply()
+        _state.value = _state.value.copy(zygMode = on)
+        L.i("UI 进程内供音 → ${if (on) "开" else "关"}（目标 ${inj.zygTargets.size} 个）")
+    }
+
+    fun zygTargets(): Set<String> = com.taocrypt.micmask.inject.MicInjector.zygTargets
+
+    /** 进程内供音的目标应用（白名单）：存 prefs 并立刻写到 /dev/micmask/targets.txt（已在运行的目标应用要重启才加载） */
+    fun setZygTargets(pkgs: Set<String>) {
+        val inj = com.taocrypt.micmask.inject.MicInjector
+        inj.zygTargets = pkgs.toSet()
+        prefs.edit().putStringSet("zyg_targets", pkgs.toSet()).apply()
+        _state.value = _state.value.copy(zygTargets = pkgs.toSet())
+        Thread {
+            val err = inj.pushZygTargets()
+            if (err != null) L.w("进程内供音：写白名单失败：$err") else L.i("进程内供音白名单：${pkgs.sorted().joinToString().ifEmpty { "（空）" }}")
+        }.start()
+    }
 
     fun refreshVoices() {
         val v = ModelStore.currentVoice(ctx) ?: ""

@@ -1,6 +1,6 @@
 id=micmask_privapp
-name=MicMask 系统权限模块
-version=1.0
-versionCode=1
+name=MicMask 系统权限 + 进程内供音模块
+version=2.0
+versionCode=2
 author=Taocrypt
-description=把已安装的 MicMask 挂成 /product/priv-app 并授予 MODIFY_AUDIO_ROUTING / CAPTURE_AUDIO_OUTPUT，供 MicMask「系统权限模式」使用（shell 没有音频路由权限的已 ROOT 机型）。
+description=①把已安装的 MicMask 挂成 priv-app 并授予 MODIFY_AUDIO_ROUTING / CAPTURE_AUDIO_OUTPUT（系统权限模式）；②进程内供音（Zygisk，arm64）：只在所选应用里把变声音频直接送进录音读取，不走 AudioPolicy 注入。

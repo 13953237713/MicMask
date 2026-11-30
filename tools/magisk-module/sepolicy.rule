@@ -1,0 +1,17 @@
+type micmask_shm
+typeattribute micmask_shm file_type
+typeattribute micmask_shm mlstrustedobject
+allow micmask_shm tmpfs filesystem associate
+allow micmask_shm device filesystem associate
+allow zygote micmask_shm dir { search getattr open read }
+allow zygote micmask_shm file { open read write getattr map }
+allow appdomain micmask_shm dir { search getattr open read }
+allow appdomain micmask_shm file { open read write getattr map }
+allow shell micmask_shm dir { search getattr open read }
+allow shell micmask_shm file { open read write getattr map }
+allow magisk micmask_shm dir *
+allow magisk micmask_shm file *
+allow su micmask_shm dir *
+allow su micmask_shm file *
+allow ksu micmask_shm dir *
+allow ksu micmask_shm file *

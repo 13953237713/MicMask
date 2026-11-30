@@ -24,6 +24,9 @@
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.CAPTURE_AUDIO_OUTPUT"
         tools:ignore="ProtectedPermissions" />
+    <!-- 进程内供音（模块）+ 系统权限模式：Android 16+ 并发录音仲裁的旁路权限（signature|privileged，同样只有刷模块才会被授予；旧系统忽略） -->
+    <uses-permission android:name="android.permission.BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION"
+        tools:ignore="ProtectedPermissions" />
     <!-- 系统权限模式下 LiveService 以 mediaPlayback|microphone 启动（其他模式仍只传 mediaPlayback） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- 输入通道「蓝牙耳机」（phone15）：选择时才申请 BLUETOOTH_CONNECT（API 31+）；旧版系统 startBluetoothSco 需要 BLUETOOTH / MODIFY_AUDIO_SETTINGS -->

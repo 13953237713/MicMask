@@ -1,11 +1,12 @@
 name: Build
 
 # push 到 main      -> 构建 APK，上传为 workflow 产物
+# push 到 feat/module-zygisk -> 同上（进程内供音开发分支，只出产物，不发版）
 # push v* 标签       -> 同上，再发布 GitHub Release（APK + 系统权限模块 zip + update.json，说明取自 CHANGELOG.md）
 # pull_request      -> 只构建
 on:
   push:
-    branches: [main]
+    branches: [main, feat/module-zygisk]
     tags: ['v*']
     paths-ignore:
       - 'sponsors/**'
@@ -97,8 +98,16 @@ jobs:
           VER=${{ steps.ver.outputs.version }}
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/MicMask-$VER-android-arm64-v8a.apk
-          # 系统权限模块（Magisk/KernelSU/APatch）：不含 APK，刷入时复制手机上已装的 MicMask
-          bash tools/magisk-module/build.sh
+          # 系统权限 + 进程内供音模块（Magisk/KernelSU/APatch）：不含 APK，刷入时复制手机上已装的 MicMask；
+          # Zygisk loader / 后端 / ShadowHook 辅助库用同一个 NDK 编译，缺了直接失败（MM_REQUIRE_ZYGISK=1）
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" MM_REQUIRE_ZYGISK=1 bash tools/magisk-module/build.sh
+          unzip -l build/micmask-privapp-module.zip | grep -E 'zygisk/arm64-v8a.so|lib/arm64-v8a/libmicmask_zyg.so|lib/arm64-v8a/libshadowhook_nothing.so|sepolicy.rule|post-fs-data.sh'
+          # APK 里要有供音写入端的 JNI 符号
+          unzip -p dist/MicMask-$VER-android-arm64-v8a.apk lib/arm64-v8a/libmicmask_vocoder.so > "$RUNNER_TEMP/voc.so"
+          NM=$(ls "$ANDROID_HOME"/ndk/28.2.13676358/toolchains/llvm/prebuilt/*/bin/llvm-nm | head -1)
+          "$NM" -D --defined-only "$RUNNER_TEMP/voc.so" | grep -q Java_com_taocrypt_micmask_inject_ShmSink_nWrite
+          "$NM" -D --defined-only build/magisk-native/libmicmask_loader.so | grep -E 'zygisk_module_entry'
+          "$NM" -D --defined-only build/magisk-native/libmicmask_zyg.so | grep -E 'mm_zyg_(bind|install|prepare|metadata)'
           cp build/micmask-privapp-module.zip dist/MicMask-$VER-privapp-module.zip
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/apksigner" verify --print-certs dist/*.apk | grep -E 'Signer #1 certificate (DN|SHA-256)' || true

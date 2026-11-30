@@ -143,6 +143,21 @@ App 侧的「系统权限模式」为本仓库按现有注入服务重新实现�
 
 感谢 IndiTheo 与 IndiDevs。
 
+### GlassMic（进程内供音，GPL-3.0）
+
+模块的「进程内供音」（`tools/magisk-module/native/`）参照并改写自
+[lm060719/glassmic-module](https://github.com/lm060719/glassmic-module)（GPL-3.0，提交 c33b2d2）：
+Zygisk loader 结构（白名单在 `preAppSpecialize` 判定、不在名单立即卸载、按描述符加载后端）、
+`AudioRecord::read` / AAudio / OpenSL ES 录音 hook 与格式元数据（JNI `native_start` / `native_release`）、
+按流分配的读取器与下采样滤波、ShadowHook 辅助库按描述符加载的做法，以及固定 sha256 的依赖下载脚本。
+MicMask 改为：共享通道放在 `/dev/micmask`（专用 SELinux 类型 `micmask_shm`），由 MicMask 的注入服务写入（48 kHz 单声道 s16），
+没有 companion / 守护进程；读取端按心跳放行真麦、超出目标延迟前跳、欠载补舒适噪声。两者同为 GPL-3.0，
+全文见 `tools/magisk-module/licenses/glassmic-GPL-3.0.txt`。感谢 GlassMic 作者。
+
+模块同时使用 [ShadowHook](https://github.com/bytedance/android-inline-hook) v2.0.1（MIT，Copyright (c) 2021-2026 ByteDance Inc.）
+与 [zygisk-module-sample](https://github.com/topjohnwu/zygisk-module-sample) 的 `zygisk.hpp`（ISC，Copyright 2022-2023 John "topjohnwu" Wu），
+均在构建时按 `tools/magisk-module/native/deps.lock.json` 固定 sha256 下载，许可全文随模块分发（`licenses/`）。
+
 感谢以上作者。
 
 | 组件 | 许可 |
@@ -152,6 +167,9 @@ App 侧的「系统权限模式」为本仓库按现有注入服务重新实现�
 | Kyant0/AndroidLiquidGlass（miuix 示例中液态玻璃效果的来源） | Apache-2.0 |
 | Shizuku API / Provider | Apache-2.0 |
 | VirtuMic：Magisk 系统权限模块的安装入口与 priv-app / privapp-permissions 结构（tools/magisk-module） | MIT（见上文） |
+| GlassMic：模块「进程内供音」的 Zygisk loader / 录音 hook / 读取器结构（tools/magisk-module/native，改写） | GPL-3.0（见上文） |
+| ShadowHook v2.0.1：进程内供音的 inline hook（静态链进模块的 libmicmask_zyg.so，另带 libshadowhook_nothing.so） | MIT |
+| zygisk-module-sample `zygisk.hpp`：Zygisk API 头文件 | ISC |
 | ONNX Runtime | MIT |
 | TorchGate（RVC WebUI，Asaf Zorea）/ noisereduce：输入/输出谱门限降噪思路（TorchGate.kt，Kotlin 重写） | MIT（见上文） |
 | mobile-rvc：原生 NEON fp16 声码器内核（app/src/main/cpp/vocoder） | MIT（见上文） |

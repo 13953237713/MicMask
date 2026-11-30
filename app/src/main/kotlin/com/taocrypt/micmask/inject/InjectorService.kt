@@ -119,6 +119,15 @@ class InjectorService : Binder {
          */
         const val TX_LINK = 27
         const val LINK_MAGIC = 0x4C4E4B31
+        /**
+         * 供音方式（2.1.1-alpha.16，进程内供音）：回 [SINK_MAGIC]（旧服务不认识这个事务码就回不出来，App 据此回退 AudioPolicy）。
+         * op(int) 1 = 选择：want(int)（0 AudioPolicy 注入，1 进程内供音 /dev/micmask）+ 白名单(String?，非 null 时顺带写 targets.txt）
+         *             → 回 ok(int)（1 = 下次实时变声走共享通道）+ detail(String?，失败原因）
+         *         2 = 写白名单 String → 回 err(String?)
+         *         3 = 读消费者状态 → 回 String（每行一个目标进程）
+         */
+        const val TX_SINK = 28
+        const val SINK_MAGIC = 0x534E4B31
         /** 实时变声写注入轨道单次最多等这么久（alpha.4 小米实测正常阻塞写 p50≈45ms、偶发 ≤ 340ms） */
         const val WRITE_WAIT_MS = 400L
         /** 已判定卡住后每次写只等这么久，主循环继续按麦克风节拍跑 */
@@ -155,6 +164,10 @@ class InjectorService : Binder {
     @Volatile private var pcm: ByteArray = ByteArray(0)
     @Volatile private var policy: Any? = null
     @Volatile private var track: AudioTrack? = null
+    /** 进程内供音：App 经 TX_SINK 选了共享通道（实时变声开始时才真正打开） */
+    @Volatile private var sinkWant = 0
+    /** 本次实时变声正走共享通道（不注册 AudioPolicy、不建注入轨道） */
+    @Volatile private var shmActive = false
     @Volatile private var worker: Thread? = null
     @Volatile private var running = false
     @Volatile private var targetUids = IntArray(0)
@@ -257,6 +270,32 @@ class InjectorService : Binder {
                             for (i in 0 until k) { val v = tmp[i].toInt(); bytes[2 * i] = v.toByte(); bytes[2 * i + 1] = (v shr 8).toByte() }
                             reply?.writeByteArray(bytes)
                         }
+                    }
+                    return true
+                }
+                TX_SINK -> {
+                    reply?.writeNoException()
+                    reply?.writeInt(SINK_MAGIC)
+                    when (data.readInt()) {
+                        1 -> {
+                            val want = data.readInt()
+                            val targets = if (data.dataAvail() > 0) data.readString() else null
+                            var detail: String? = null
+                            if (want == 1) {
+                                if (targets != null) ShmSink.writeTargets(targets)?.let { slog('W', "供音：$it") }
+                                // 先试着打开一次（不开始供音），失败立刻告诉 App 回退
+                                detail = if (!ShmSink.present()) "共享通道 ${ShmSink.PCM} 不存在（模块未安装 / 未重启 / 不是新版模块）"
+                                    else ShmSink.open()?.also { ShmSink.close() } ?: run { ShmSink.setState(false); ShmSink.close(); null }
+                                if (detail == null && ShmSink.status().contains("selinux=fail")) detail = "模块的 SELinux 规则没有生效（status: selinux=fail）"
+                            }
+                            sinkWant = if (want == 1 && detail == null) 1 else 0
+                            slog(if (detail != null) 'W' else 'I', "供音方式 → " + (if (sinkWant == 1) "进程内供音（模块，共享通道 ${ShmSink.DIR}）" else "AudioPolicy 注入") +
+                                (detail?.let { "；进程内供音不可用：$it" } ?: "") + (if (want == 1 && targets != null) "；白名单 ${targets.lines().count { it.isNotBlank() }} 个" else ""))
+                            reply?.writeInt(sinkWant)
+                            reply?.writeString(detail)
+                        }
+                        2 -> reply?.writeString(ShmSink.writeTargets(data.readString().orEmpty()))
+                        3 -> reply?.writeString(if (ShmSink.available()) ShmSink.consumers().joinToString("\n") { it.line() } else "")
                     }
                     return true
                 }
@@ -513,12 +552,30 @@ class InjectorService : Binder {
         disarm("re-arm")
         if (uids.any { it < 10000 }) return "目标 uid 无效：${uids.joinToString()}"
         if (Build.VERSION.SDK_INT < 29) return "需要 Android 10 及以上"
-        if (!hasRoutingPermission()) return "当前 ROM 的 shell 没有 MODIFY_AUDIO_ROUTING 权限"
+        // 进程内供音：不注册 AudioPolicy，也就不需要 MODIFY_AUDIO_ROUTING；共享通道打不开就回退 AudioPolicy（日志写原因）
+        var shm = false
+        if (live && sinkWant == 1) {
+            val e = ShmSink.open()
+            if (e == null) { shm = true; ShmSink.setState(true) }
+            else slog('W', "进程内供音打不开（$e），本次回退 AudioPolicy 注入")
+        }
+        if (!shm && !hasRoutingPermission()) return "当前 ROM 的 shell 没有 MODIFY_AUDIO_ROUTING 权限"
         val c = shellCtx ?: return "服务没有拿到 Context（Shizuku 版本过低？）"
         val audioManager = am ?: return "AudioManager 不可用"
 
         armGen++; cycling = false
-        buildAndRegister(uids, c, audioManager)?.let { return it }
+        if (shm) {
+            shmActive = true
+            scopeAll = uids.isEmpty(); autoNoExclude = false
+            // priv-app 宿主：真麦录音先声明隐私敏感（目标应用的并发录音被静音也无妨，它读到的是共享音频），被静音时再改非隐私
+            ShellAudioRecord.privacySensitive = inApp
+            shmSeen.clear(); shmIdleSec = 0; shmIdleWarned = false
+            slog('I', "供音方式：进程内供音（模块）。不注册 AudioPolicy；目标应用需在模块白名单里并在白名单生效后启动" +
+                (if (inApp) "；真麦按隐私敏感录音（被静音时改非隐私）" else ""))
+        } else {
+            ShellAudioRecord.privacySensitive = false
+            buildAndRegister(uids, c, audioManager)?.let { return it }
+        }
 
         targetUids = uids
         baseRecCount = recCount()
@@ -738,7 +795,7 @@ class InjectorService : Binder {
     private val lvlHist = ArrayDeque<Float>()
 
     /** 别的应用（非我们自己）有录音被系统静音 */
-    private fun targetSilenced(): Boolean = runCatching {
+    private fun targetSilenced(): Boolean = if (shmActive) false else runCatching {
         val list = am?.activeRecordingConfigurations ?: return false
         val c = android.media.AudioRecordingConfiguration::class.java
         val gu = c.getMethod("getClientUid"); val gs = c.getMethod("isClientSilenced")
@@ -2004,6 +2061,14 @@ class InjectorService : Binder {
                         if (sil) {
                             silSec++
                             if (!micHint.startsWith("麦克风被系统静音")) { micHint = "麦克风被系统静音（其他应用可能占用了录音）"; slog('W', micHint) }
+                            if (silSec >= 2 && shmActive && inApp && ShellAudioRecord.privacySensitive) {
+                                // 进程内供音 + priv-app：隐私敏感录音仍被静音 → 改非隐私录音，靠 CAPTURE_AUDIO_OUTPUT（Android 16+ 还有 BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION）绕过并发仲裁
+                                silSec = 0
+                                ShellAudioRecord.privacySensitive = false
+                                slog('W', "进程内供音：隐私敏感录音被系统静音（${silWho()}），改非隐私录音（CAPTURE_AUDIO_OUTPUT 绕过并发仲裁）")
+                                if (!rebuildRec("改非隐私录音")) return
+                                continue
+                            }
                             if (silSec >= 2 && !a11yOn && !a11yFailed && appRecording()) {
                                 // 被别的应用（微信等）抢了麦：先改无障碍录音，两边都不被静音；若再抢回来会让对方被静音（显示麦克风被占用）
                                 silSec = 0
@@ -2216,7 +2281,7 @@ class InjectorService : Binder {
                     }
                     if (linkTap) linkRing.write(if (linkTapMic) mic else tapBuf, 0, hop)
                     val tw0 = System.nanoTime()
-                    if (!writeOutLive(outBytes)) break
+                    if (!writeOutLive(outBytes, tapBuf)) break
                     wrMax = maxOf(wrMax, System.nanoTime() - tw0)
                     val now = System.nanoTime()
                     if (now - statT >= 1_000_000_000L) {
@@ -2224,6 +2289,7 @@ class InjectorService : Binder {
                         slog('M', "live/s mic=${"%.0f".format(liveLevelDb)}dB readMax=${rdMax / 1_000_000}ms writeMax=${wrMax / 1_000_000}ms " +
                             "outBuf=${obMin * 1000 / SR}~${obMax * 1000 / SR}ms 断流+${underruns - lastUnder} 积压mic=${micRing.size() * 1000 / SR}ms 目标在录=$rc" + (if (rec == null) " 本机麦=关（仅接收）" else ""))
                         if (rc != lastRec) { slog('I', "目标录音数 $lastRec → $rc ${recDetail()}"); lastRec = rc }
+                        if (shmActive) shmReport(rc)
                         statT = now; rdMax = 0; wrMax = 0; obMin = Int.MAX_VALUE; obMax = 0; lastUnder = underruns
                     }
                     continue
@@ -2250,7 +2316,7 @@ class InjectorService : Binder {
                 if (linkTap) linkRing.write(tapBuf, 0, hop)
                 liveLevelDb = (10 * Math.log10(e / hop + 1e-12)).toFloat()
                 liveFrames++
-                if (!writeOutLive(outBytes)) break
+                if (!writeOutLive(outBytes, tapBuf)) break
             }
         } catch (t: Throwable) {
             lastError = describe(t)
@@ -2481,6 +2547,7 @@ class InjectorService : Binder {
      * 每次通话只做一次；正常机型目标录音会照常出现，不会触发
      */
     private fun cyclePolicy(why: String? = null) {
+        if (shmActive) return   // 进程内供音没有策略可撤
         if (cycling) return
         cycling = true
         val gen = armGen
@@ -2513,6 +2580,28 @@ class InjectorService : Binder {
             } catch (t: Throwable) { slog('E', "重新接管出错", t) } finally { if (gen == armGen) cycling = false }
         }, "micmask-recycle").apply { isDaemon = true; start() }
     }
+
+    // ---- 进程内供音：每秒看一次读取端（目标应用进程），接入 / 退出记 I，每 5 s 记一次明细（M）
+    private val shmSeen = HashMap<Int, String>()
+    private var shmIdleSec = 0
+    private var shmIdleWarned = false
+    private var shmTick = 0
+    private fun shmReport(targetRecs: Int) = runCatching {
+        val cs = ShmSink.consumers()
+        val now = cs.filter { it.alive }.associateBy { it.pid }
+        for ((pid, c) in now) if (pid !in shmSeen) slog('I', "供音：${c.pkg} 已接入（pid $pid，${c.stageText()}，hook=${c.hooks()}${if (c.error != 0) "，err=${c.error}" else ""}）")
+        for ((pid, pkg) in shmSeen) if (pid !in now) slog('I', "供音：$pkg（pid $pid）已退出")
+        shmSeen.clear(); for ((pid, c) in now) shmSeen[pid] = c.pkg
+        val reading = cs.any { it.alive && it.lastReadAgoMs in 0..1500 }
+        if (targetRecs > 0 && !reading) {
+            if (++shmIdleSec >= 5 && !shmIdleWarned) {
+                shmIdleWarned = true
+                slog('W', "供音：有应用在录音但没有读取共享音频 ${shmIdleSec}s${recDetail()}——它不在模块白名单里、白名单生效前就已启动（需重启该应用）、或 Zygisk 没生效；接入的进程：" +
+                    cs.joinToString("；") { it.line() }.ifEmpty { "无" })
+            }
+        } else { shmIdleSec = 0; if (reading) shmIdleWarned = false }
+        if (++shmTick >= 5) { shmTick = 0; cs.filter { it.alive }.forEach { slog('M', "供音 ${it.line()}") } }
+    }.onFailure { slog('W', "供音状态读取失败：${it.message}") }
 
     /** 写注入轨道；写失败先重建一次再写，仍失败返回 false（结束变声） */
     private fun writeOut(b: ByteArray): Boolean {
@@ -2557,7 +2646,8 @@ class InjectorService : Binder {
      * 之后每 5 s 再重建一次。写出恢复时记一行。返回 false = 结束变声（与旧 writeOut 一致：写错误且重建失败）。
      * 非阻塞写不被支持（ERROR_BAD_VALUE / 不支持的模式）时本次变声退回阻塞写。
      */
-    private fun writeOutLive(b: ByteArray): Boolean {
+    private fun writeOutLive(b: ByteArray, mono: ShortArray): Boolean {
+        if (shmActive) { ShmSink.write(mono, 0, mono.size); return true }
         if (cycling) return true
         if (!nbWrite) {
             outBusySinceNs = System.nanoTime()
@@ -2642,7 +2732,7 @@ class InjectorService : Binder {
 
     @Synchronized
     private fun disarm(why: String) {
-        if (!running && policy == null) return
+        if (!running && policy == null && !shmActive) return
         running = false
         setMonitor(false)
         synchronized(capLock) { capBuf = null }
@@ -2656,6 +2746,7 @@ class InjectorService : Binder {
         runCatching { track?.stop() }
         runCatching { track?.release() }
         track = null
+        if (shmActive) { ShmSink.close(); shmActive = false; slog('I', "进程内供音已停止（目标应用改回真麦）") }
         unregister()
         phase = "IDLE"
     }
@@ -2778,6 +2869,7 @@ class InjectorService : Binder {
             "phase=$phase",
             "uid=${Process.myUid()}/rec${ShellAudioRecord.REC_UID}",
             "perm=${if (hasRoutingPermission()) 1 else 0}",
+            "sink=${if (shmActive) "shm" else "policy"}",
             "target=${if (scopeAll) "auto" else targetUids.joinToString(",")}",
             "trig=$trigger",
             "recs=${recCount()}",

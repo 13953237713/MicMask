@@ -1,0 +1,95 @@
+// MicMask — GPL-3.0-or-later
+//
+// 「进程内供音」共享通道（/dev/micmask）：注入服务（写入端，shell / root / priv-app）与
+// Zygisk 后端（读取端，在目标应用进程里 hook 录音读取）共用的内存布局。
+//
+//   /dev/micmask/pcm          MmPcm：48 kHz 单声道 s16 环形缓冲（约 2 s）+ 心跳 / generation / writeFrame
+//   /dev/micmask/stat         MmStat：读取端（目标应用进程）的消费者槽，写入端只读来记日志
+//   /dev/micmask/targets.txt  白名单（包名，空白分隔），Zygisk loader 在 preAppSpecialize 读
+//   /dev/micmask/status       模块状态（文本，post-fs-data 写）
+//
+// 布局思路参考 GlassMic（lm060719/glassmic-module，GPL-3.0）的 SharedAudio / ClientStats，
+// 改为 s16 单声道、写入端在注入服务、读取端直接 mmap /dev 文件（没有 companion / daemon）。
+// 改动布局必须同时改 MM_PCM_VERSION / MM_STAT_VERSION 与 post-fs-data.sh 里的文件大小。
+#pragma once
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <time.h>
+
+namespace mm {
+
+constexpr uint32_t MM_PCM_MAGIC = 0x314D4D50;   // "PMM1"
+constexpr uint32_t MM_PCM_VERSION = 1;
+constexpr uint32_t MM_STAT_MAGIC = 0x314D4D53;  // "SMM1"
+constexpr uint32_t MM_STAT_VERSION = 1;
+constexpr uint32_t MM_RATE = 48000;
+constexpr uint32_t MM_CAPACITY = 96000;          // 2 s
+constexpr uint32_t MM_SLOTS = 32;
+constexpr uint32_t MM_DEFAULT_TARGET_MS = 40;    // 读取端目标延迟（写入端可改）
+constexpr uint32_t MM_LATE_EXTRA_MS = 60;        // 落后超过 目标 + 60 ms 就前跳
+constexpr uint64_t MM_STALE_NS = 500000000ULL;   // 心跳超过 500 ms → 放行真麦
+
+constexpr const char* MM_DIR = "/dev/micmask";
+constexpr const char* MM_PCM = "/dev/micmask/pcm";
+constexpr const char* MM_STAT = "/dev/micmask/stat";
+constexpr const char* MM_TARGETS = "/dev/micmask/targets.txt";
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "u64 atomics");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "u32 atomics");
+static_assert(std::atomic<int16_t>::is_always_lock_free, "s16 atomics");
+static_assert(sizeof(std::atomic<int16_t>) == 2, "s16 atomic size");
+
+struct alignas(64) MmPcm {
+    // 文件新建时全 0；写入端第一次打开时填 magic 等字段（magic 最后写）
+    std::atomic<uint32_t> magic;
+    uint32_t version, rate, capacity;
+    std::atomic<uint32_t> state;          // 0 = 关（读取端放行真麦） 1 = 供音中
+    std::atomic<uint32_t> generation;     // 写入端每次打开 +1，读取端据此重新对齐
+    std::atomic<uint32_t> targetMs;
+    std::atomic<int32_t> writerPid;
+    std::atomic<uint64_t> heartbeatNs;    // CLOCK_MONOTONIC
+    std::atomic<uint64_t> writeFrame;     // 已写入的总帧数（单调递增）
+    uint8_t reserved[128 - 48];
+    std::atomic<int16_t> samples[MM_CAPACITY];
+};
+static_assert(offsetof(MmPcm, samples) == 128, "pcm header");
+static_assert(sizeof(MmPcm) == 128 + MM_CAPACITY * 2, "pcm size");  // 192128，post-fs-data.sh 用
+
+// 阶段（stage）
+enum : uint32_t { MM_STAGE_NONE = 0, MM_STAGE_BOUND = 1, MM_STAGE_INSTALLING = 2, MM_STAGE_HOOKED = 3, MM_STAGE_FAILED = 4 };
+// hookMask 位
+enum : uint32_t { MM_HOOK_RECORD_META = 1, MM_HOOK_RECORD_READ = 2, MM_HOOK_AAUDIO_READ = 4, MM_HOOK_AAUDIO_CB = 8, MM_HOOK_OPENSL = 16 };
+
+struct alignas(64) MmSlot {
+    std::atomic<int32_t> pid;             // 0 = 空闲
+    std::atomic<uint32_t> uid;
+    std::atomic<uint32_t> hookMask;
+    std::atomic<uint32_t> stage;
+    std::atomic<uint32_t> error;
+    std::atomic<uint32_t> rate;           // 最近一次读取的采样率 | 声道数 << 24
+    std::atomic<uint64_t> lastReadNs;     // 最近一次进入录音读取
+    std::atomic<uint64_t> reads;          // 用共享音频替换的次数
+    std::atomic<uint64_t> frames;
+    std::atomic<uint64_t> underrun;       // 欠载（补舒适噪声）的帧数（48 kHz 计）
+    std::atomic<uint64_t> skipped;        // 前跳丢掉的帧数（48 kHz 计）
+    std::atomic<uint64_t> passthru;       // 放行真麦的次数（心跳过期 / 关）
+    char pkg[56];
+};
+static_assert(sizeof(MmSlot) == 128, "slot size");
+
+struct alignas(64) MmStat {
+    std::atomic<uint32_t> magic;
+    uint32_t version, slots, slotSize;
+    uint8_t reserved[64 - 16];
+    MmSlot slot[MM_SLOTS];
+};
+static_assert(sizeof(MmStat) == 64 + MM_SLOTS * 128, "stat size");     // 4160，post-fs-data.sh 用
+
+inline uint64_t mmNowNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
+}
+
+}  // namespace mm

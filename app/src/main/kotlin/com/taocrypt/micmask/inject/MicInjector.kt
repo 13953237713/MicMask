@@ -346,6 +346,65 @@ object MicInjector {
     @Volatile var privMode = false
     @Volatile private var localSvc: InjectorService? = null
 
+    // ------------------------------------------------------------ 进程内供音（模块的 Zygisk 部分）
+
+    /** 模块的 Zygisk loader 在 MicMask 进程启动时设的环境变量（值 = Zygisk 部分版本）；null = Zygisk 部分没生效 */
+    fun zygiskVersion(): String? = runCatching { android.system.Os.getenv("MICMASK_ZYGISK") }.getOrNull()?.takeIf { it.isNotBlank() }
+    /** 进程内供音可用：Zygisk loader 生效 + 共享通道在 */
+    fun zygAvailable(): Boolean = zygiskVersion() != null && ShmSink.present()
+    /** 不可用时的原因（日志 / 界面） */
+    fun zygUnavailableWhy(): String = when {
+        zygiskVersion() == null && !ShmSink.present() -> tr("没有检测到新版 MicMask 模块（需刷入含进程内供音的模块并重启）")
+        zygiskVersion() == null -> tr("模块已装但 Zygisk 没有生效：请在 Magisk 开启 Zygisk，KernelSU / APatch 需装 Zygisk Next 等")
+        !ShmSink.present() -> tr("Zygisk 已生效但共享通道 /dev/micmask 不存在：请重启手机")
+        else -> ""
+    }
+    /** 用户开启了进程内供音（设置「运行模式」） */
+    @Volatile var zygMode = false
+    /** 进程内供音的目标应用白名单（与 AudioPolicy 的「目标应用」分开，默认空） */
+    @Volatile var zygTargets: Set<String> = emptySet()
+    /** 最近一次实时变声实际用的供音方式（日志 / 状态行）："shm" / "policy" / "" */
+    @Volatile var sinkNow = ""
+
+    /** 写白名单：App 直接写 /dev/micmask/targets.txt，失败再经注入服务写；返回 null = 成功 */
+    fun pushZygTargets(): String? {
+        val text = ShmSink.normalize(zygTargets)
+        val direct = ShmSink.writeTargets(text) ?: return null
+        if (binder == null) return direct
+        return runCatching {
+            call(InjectorService.TX_SINK, { it.writeInt(2); it.writeString(text) }) { r -> if (r.readInt() == InjectorService.SINK_MAGIC) r.readString() else tr("注入服务版本过旧") }
+        }.getOrElse { it.message ?: direct }
+    }
+
+    /** 读取端状态（每行一个目标进程）；服务不支持时为空 */
+    fun zygConsumers(): String = runCatching {
+        call(InjectorService.TX_SINK, { it.writeInt(3) }) { r -> if (r.readInt() == InjectorService.SINK_MAGIC) r.readString().orEmpty() else "" }
+    }.getOrDefault("")
+
+    /** 开始实时变声前选供音方式（在注入服务线程里调用）：进程内供音的条件不满足就回退 AudioPolicy，并写日志原因 */
+    private fun selectSink() {
+        val want = zygMode
+        val why = when {
+            !want -> null
+            !zygAvailable() -> zygUnavailableWhy()
+            zygTargets.isEmpty() -> tr("进程内供音的目标应用白名单为空")
+            else -> null
+        }
+        val wantShm = want && why == null
+        val text = if (wantShm) ShmSink.normalize(zygTargets) else null
+        if (wantShm) ShmSink.writeTargets(text!!)?.let { L.w("进程内供音：App 直接写白名单失败（$it），交给注入服务写") }
+        val res = runCatching {
+            call(InjectorService.TX_SINK, { it.writeInt(1); it.writeInt(if (wantShm) 1 else 0); it.writeString(text) }) { r ->
+                if (r.readInt() != InjectorService.SINK_MAGIC) null else (r.readInt() to r.readString())
+            }
+        }.getOrNull()
+        sinkNow = when {
+            res == null -> { if (want) L.w("进程内供音：注入服务版本过旧（不认识供音方式），回退 AudioPolicy 注入"); "policy" }
+            res.first == 1 -> { L.i("供音方式：进程内供音（模块 Zygisk ${zygiskVersion()}），目标：${zygTargets.sorted().joinToString()}"); "shm" }
+            else -> { if (want) L.w("进程内供音不可用，回退 AudioPolicy 注入：${why ?: res.second ?: "?"}"); "policy" }
+        }
+    }
+
     /** App 自身是否被系统授予了 MODIFY_AUDIO_ROUTING（只有装了系统权限模块成为 priv-app 才会有） */
     fun privGranted(ctx: Context): Boolean = android.os.Build.VERSION.SDK_INT >= 29 &&
         ctx.checkSelfPermission("android.permission.MODIFY_AUDIO_ROUTING") == PackageManager.PERMISSION_GRANTED
@@ -525,6 +584,7 @@ object MicInjector {
             Thread {
                 // 传音接收模式开关每次都下发（旧 shell 不认识就忽略），保证普通变声/AI 变声不会沿用上一次接收的设置
                 runCatching { call(InjectorService.TX_LINK, { it.writeInt(1); it.writeInt(if (linkRx) 1 else 0) }) { } }
+                selectSink()
                 val err = runCatching {
                     call(InjectorService.TX_LIVE_START, {
                         it.writeInt(uids.size); uids.forEach { u -> it.writeInt(u) }
@@ -555,7 +615,7 @@ object MicInjector {
                     kv["under"]?.toLongOrNull()?.let { underNow = it }
                     kv["bench"]?.takeIf { it.isNotEmpty() && it != lastBench }?.let { b -> lastBench = b; onBench?.invoke(b) }
                     perfOf(kv)
-                    main.post { status((modeLabel ?: if (external) tr("AI 变声") else tr("普通变声")) + tr(" · 麦电平 {0} · 目标在录={1} · 缓冲 {2} ms · 断流 {3}", kv["live"], kv["recs"], (kv["outBuf"]?.toIntOrNull() ?: 0) / 48, kv["under"]) + (kv["eng"]?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: statusExtra?.invoke()?.let { " · $it" } ?: "") +
+                    main.post { status((modeLabel ?: if (external) tr("AI 变声") else tr("普通变声")) + (if (kv["sink"] == "shm") tr(" · 进程内供音") else "") + tr(" · 麦电平 {0} · 目标在录={1} · 缓冲 {2} ms · 断流 {3}", kv["live"], kv["recs"], (kv["outBuf"]?.toIntOrNull() ?: 0) / 48, kv["under"]) + (kv["eng"]?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: statusExtra?.invoke()?.let { " · $it" } ?: "") +
                         // shell 侧 micHint 原文（供 i18n_check）：tr("没有收到麦克风数据，正在重建录音") tr("采集到的是纯静音（麦克风可能被系统静音或被占用）") tr("麦克风被系统静音（其他应用可能占用了录音）") tr("通话占用了降噪录音，已自动改用原始麦克风") tr("麦克风只录到静音，正在换录音方式") tr("麦克风只录到静音：请检查系统的麦克风权限/隐私开关，或在设置里换录音方式")
                         (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + tr(it) } ?: "") +
                         // shell 侧 note 原文（2.1.1-alpha.6，供 i18n_check）：tr("注入通道不再取声音（可能被游戏或系统接管），正在重建") tr("声纹聚焦：本机性能不足，已降级")

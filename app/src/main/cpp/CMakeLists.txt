@@ -10,7 +10,10 @@ add_library(micmask_vocoder SHARED
   vocoder/conv_f32.cpp
   vocoder/conv_f16.cpp
   vocoder/native_decoder.cpp
-  vocoder/jni_vocoder.cpp)
+  vocoder/jni_vocoder.cpp
+  # 进程内供音（Zygisk 模块）写入端：布局头文件与模块共用
+  shm/jni_shm.cpp)
+target_include_directories(micmask_vocoder PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/magisk-module/native)
 target_compile_options(micmask_vocoder PRIVATE -O3 -fvisibility=hidden -ffunction-sections -fdata-sections
   -Wall -Wextra -Wno-unused-parameter)
 if(ANDROID_ABI STREQUAL "arm64-v8a")
