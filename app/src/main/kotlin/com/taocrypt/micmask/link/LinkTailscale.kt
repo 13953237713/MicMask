@@ -53,7 +53,7 @@ data class TsUi(
 @SuppressLint("StaticFieldLeak")
 object LinkTailscale {
     /** 插件 Release 标签（发插件时改这里，与电脑版 DeskTailscale.PLUGIN_TAG 一致；暂无该 Release 时界面显示「插件尚未发布」） */
-    const val PLUGIN_TAG = "ts-plugin-v0.1.0"
+    const val PLUGIN_TAG = "ts-plugin-v0.1.1"
     const val MANIFEST_GH = "https://github.com/Taocrypt/MicMask/releases/download/$PLUGIN_TAG/manifest.json"
     const val TERMS = "https://tailscale.com/terms"
     const val PRIVACY = "https://tailscale.com/privacy-policy"
