@@ -318,35 +318,52 @@ object TrackClock {
  * - 每秒统计一次排队最小值，若整秒都比目标多出 [excessMs] 以上，接下来几帧少写（丢最旧的几毫秒），把排队拉回目标。
  * 返回值写进 [prefill]（要先写的静音样本数）和 [skip]（这一帧开头要丢掉的样本数）。
  */
-class MonQueue(private val sr: Int = 48000, val targetMs: Int = 40, private val excessMs: Int = 25) {
+class MonQueue(private val sr: Int = 48000, val targetMs: Int = 40, private val excessMs: Int = 25, private val statSkipMs: Int = 300) {
     var prefill = 0; private set
     var skip = 0; private set
     private var started = false
     private var winMin = Long.MAX_VALUE
     private var winN = 0
     private var pendingSkip = 0L
+    /** round16：开始（播放头走动、首次预填）之后经过的帧数；前 [statSkipMs] 内不计入排队统计、不判断积压 */
+    private var sinceStart = 0
     /** 统计（调用方读后自行清零） */
     var prefills = 0
     var prefillSamples = 0L
     var trimmedSamples = 0L
+    /** round16：播放头还没走时为了不堆积少写的样本数 */
+    var waitTrimmed = 0L
     var qSum = 0L; var qN = 0; var qMin = Long.MAX_VALUE; var qMax = 0L
 
-    fun reset() { started = false; winMin = Long.MAX_VALUE; winN = 0; pendingSkip = 0 }
-    fun clearStats() { prefills = 0; prefillSamples = 0; trimmedSamples = 0; qSum = 0; qN = 0; qMin = Long.MAX_VALUE; qMax = 0 }
+    fun reset() { started = false; winMin = Long.MAX_VALUE; winN = 0; pendingSkip = 0; sinceStart = 0 }
+    fun clearStats() { prefills = 0; prefillSamples = 0; trimmedSamples = 0; waitTrimmed = 0; qSum = 0; qN = 0; qMin = Long.MAX_VALUE; qMax = 0 }
 
-    /** [queued] = 写之前耳返里还没播的样本数（已写 − 播放头，未知传 -1）；[underran] = 上次写之后欠载计数是否增加；[n] = 这一帧样本数 */
-    fun plan(queued: Long, underran: Boolean, n: Int, hopsPerSec: Int = 100) {
+    /**
+     * [queued] = 写之前耳返里还没播的样本数（已写 − 播放头，未知传 -1）；[underran] = 上次写之后欠载计数是否增加；[n] = 这一帧样本数；
+     * [headMoving] = 播放头已经开始走（round16：新建的 AudioTrack 播放头要过几十 ms 才动，这之前预填的静音只会堆在缓冲里，
+     * 等播放头一动排队就偏高、又被当成积压削掉。现在播放头没走时不预填，排队到目标就限量写；走了才预填并开始计时，
+     * 开始后 [statSkipMs] 内的排队不计入统计、也不判断积压）
+     */
+    fun plan(queued: Long, underran: Boolean, n: Int, hopsPerSec: Int = 100, headMoving: Boolean = true) {
         prefill = 0; skip = 0
         val target = sr.toLong() * targetMs / 1000
         if (queued < 0) { if (!started) started = true; return }
-        qSum += queued; qN++; qMin = min(qMin, queued); qMax = max(qMax, queued)
         if (!started) {
-            started = true
+            if (!headMoving) {
+                val over = queued + n - target
+                if (over > 0) { skip = minOf(n.toLong(), over).toInt(); waitTrimmed += skip }
+                return
+            }
+            started = true; sinceStart = 0
             prefill = max(0L, target - queued).toInt()
         } else if (underran && queued < target / 2) {
             prefill = (target - queued).toInt()
         }
+        val counting = sinceStart >= statSkipMs * hopsPerSec / 1000
+        if (sinceStart < Int.MAX_VALUE) sinceStart++
+        if (counting) { qSum += queued; qN++; qMin = min(qMin, queued); qMax = max(qMax, queued) }
         if (prefill > 0) { prefills++; prefillSamples += prefill; winMin = Long.MAX_VALUE; winN = 0; pendingSkip = 0; return }
+        if (!counting) return
         winMin = min(winMin, queued); winN++
         if (winN >= hopsPerSec) {
             val ex = winMin - target
@@ -358,6 +375,63 @@ class MonQueue(private val sr: Int = 48000, val targetMs: Int = 40, private val 
             val s = min(pendingSkip, (n / 4).toLong()).toInt()
             skip = s; pendingSkip -= s; trimmedSamples += s
         }
+    }
+}
+
+/**
+ * 参考预延迟（round16，纯逻辑）：vivo V2329A 外放时扬声器链路约有 200 ms getTimestamp() 不报告的延迟，
+ * AEC3 估计延迟一直在 200~250 ms、ERLE < 2 dB 不收敛（alpha.8 真机）。这里按 AEC3 自己估的延迟把参考再往后推，
+ * 让 AEC3 看到的剩余延迟回到 [residualMs] 左右。
+ * - 只在 [step] 的 allowed（AEC 开 + 外放）且参考有声时计数；
+ * - 触发：连续 [needReads] 次读数（约 100 ms 一次 → 3 s）ERLE < [trigErleDb]、估计延迟都 > [trigDelayMs] 且彼此相差 ≤ [spreadMs]
+ *   → 预延迟 += 中位数 − [residualMs]（上限 [maxMs]）；
+ * - 推过头（预延迟 > 0、估计延迟 ≤ [lowMs] 且 ERLE 仍低，同样连续 [needReads] 次）→ 预延迟 −= [backMs]；
+ * - 每次调整后 [holdReads] 次读数内不再调（等 AEC3 重新估）；ERLE 达到门限就清零计数（已收敛，保持现状）。
+ * 估计延迟本来就小（时间戳对齐正常的机型）永远不会触发，行为与以前相同。
+ */
+class AecPreDelay(val maxMs: Int = 300, private val trigDelayMs: Int = 100, private val trigErleDb: Float = 3f,
+                  private val needReads: Int = 30, private val spreadMs: Int = 30, private val residualMs: Int = 20,
+                  private val lowMs: Int = 4, private val backMs: Int = 40, private val holdReads: Int = 50) {
+    var preMs = 0; private set
+    var changes = 0; private set
+    /** 最近一次调整的说明（日志用） */
+    var lastWhy = ""; private set
+    private val hist = IntArray(needReads)
+    private var n = 0
+    private var low = 0
+    private var hold = 0
+
+    fun reset() { preMs = 0; n = 0; low = 0; hold = 0; lastWhy = "" }
+    fun clearCounters() { changes = 0 }
+
+    /** 每次读到新的 AEC3 指标调一次。返回 true = [preMs] 变了（调用方记日志） */
+    fun step(delayMs: Int, erleDb: Float, refActive: Boolean, allowed: Boolean): Boolean {
+        if (hold > 0) { hold--; return false }
+        if (!allowed || !refActive || delayMs < 0 || erleDb.isNaN()) return false
+        if (erleDb >= trigErleDb) { n = 0; low = 0; return false }
+        if (preMs > 0 && delayMs <= lowMs) {
+            n = 0
+            if (++low >= needReads) {
+                val old = preMs; preMs = max(0, preMs - backMs); low = 0; hold = holdReads; changes++
+                lastWhy = "估计延迟 ${delayMs} ms 已贴底、ERLE ${"%.1f".format(erleDb)} dB 仍低，回退 $old → $preMs ms"
+                return preMs != old
+            }
+            return false
+        }
+        low = 0
+        if (delayMs <= trigDelayMs) { n = 0; return false }
+        hist[n % needReads] = delayMs; n++
+        if (n < needReads) return false
+        val a = hist.copyOf(); a.sort()
+        if (a.last() - a.first() > spreadMs) return false   // 估计还在跳：继续等（窗口滑动）
+        val med = a[a.size / 2]
+        val old = preMs
+        preMs = min(maxMs, preMs + med - residualMs)
+        n = 0; hold = holdReads
+        if (preMs == old) return false
+        changes++
+        lastWhy = "AEC 估计延迟中位数 $med ms（连续 $needReads 次 > $trigDelayMs ms）、ERLE ${"%.1f".format(erleDb)} dB，$old → $preMs ms"
+        return true
     }
 }
 

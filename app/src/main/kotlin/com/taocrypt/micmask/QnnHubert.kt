@@ -150,6 +150,40 @@ object QnnHubert {
         L.w("NPU HuBERT：记住本机不可用（SoC ${soc()}，QNN ${QnnPack.VERSION}）：$why；之后不再尝试，删模型目录下 .qnn_hubert_bad_* 可重试")
     }
 
+    /**
+     * round16：QNN 错误码说明（QnnGraph.h，QAIRT 文档）。6031 = QNN_GRAPH_ERROR_ABORTED（被 QnnSignal 中止），
+     * 6033 = QNN_GRAPH_ERROR_TIMED_OUT（执行超时被中止）。vivo V2425A 的 NPU HuBERT 每次在第 46–49 个 QNN 分区报 6033。
+     */
+    fun qnnErrName(msg: String?): String {
+        val c = Regex("Error code: (\\d+)").find(msg ?: return "")?.groupValues?.get(1)?.toIntOrNull() ?: return ""
+        return when (c) {
+            6031 -> "QNN_GRAPH_ERROR_ABORTED（执行被中止）"
+            6033 -> "QNN_GRAPH_ERROR_TIMED_OUT（执行超时，推断：图被切成很多个 QNN 分区、HTP 在后面的分区上超时或被占用）"
+            6004 -> "QNN_GRAPH_ERROR_INVALID_TENSOR"
+            6020 -> "QNN_GRAPH_ERROR_CREATE_FAILED"
+            6022 -> "QNN_GRAPH_ERROR_FINALIZE_FAILED"
+            6039 -> "QNN_GRAPH_ERROR_INVALID_CONTEXT"
+            in 6000..6999 -> "QNN 图错误 $c"
+            else -> ""
+        }
+    }
+
+    /**
+     * round16：读生成的上下文模型（ep.context_embed_mode=1）里有几个 EPContext（= QNN 分区）、几个留在 CPU 的节点及其算子，
+     * 记一行日志。分区很多说明有算子没上 NPU（每个分区之间来回拷贝，慢且容易超时），定位 6033 用。
+     */
+    private fun ctxSummary(f: File): String = runCatching {
+        val b = f.readBytes()
+        val gf = fields(b, 0, b.size).firstOrNull { it.num == 7 && it.wire == 2 } ?: return "没有 graph"
+        val ops = HashMap<String, Int>()
+        for (x in fields(b, gf.vStart, gf.vEnd)) if (x.num == 1 && x.wire == 2) {
+            val op = fields(b, x.vStart, x.vEnd).firstOrNull { it.num == 4 }?.let { str(b, it) } ?: "?"
+            ops[op] = (ops[op] ?: 0) + 1
+        }
+        val ep = ops.remove("EPContext") ?: 0
+        "QNN 分区 $ep 个，CPU 节点 ${ops.values.sum()} 个${if (ops.isNotEmpty()) "（" + ops.entries.sortedByDescending { it.value }.take(8).joinToString(" ") { "${it.key}×${it.value}" } + "）" else ""}"
+    }.getOrElse { "读取失败：${it.javaClass.simpleName}" }
+
     fun open(env: OrtEnvironment, dir: File, src: File, n: Int, ref: OrtSession, outName: String): OrtSession? {
         val arch = QnnPack.deviceArch() ?: return null
         knownBad(src)?.let { L.w("NPU HuBERT：本机不支持（之前判定：$it），跳过，用 CPU"); return null }
@@ -172,7 +206,7 @@ object QnnHubert {
                 env.createSession(g.absolutePath, opts(dir, ctx, n)).close()
             } catch (e: Throwable) { ctx.delete(); return fail("生成 QNN 上下文失败", e) } finally { g.delete() }
             genMs = (System.nanoTime() - t0) / 1_000_000
-            L.i("NPU HuBERT：已生成 QNN 上下文 ${ctx.name}（${ctx.length() shr 10} KB，${genMs}ms）")
+            L.i("NPU HuBERT：已生成 QNN 上下文 ${ctx.name}（${ctx.length() shr 10} KB，${genMs}ms）；${ctxSummary(ctx)}")
         }
         val t1 = System.nanoTime()
         val s = try { env.createSession(ctx.absolutePath, opts(dir, null, n)) } catch (e: Throwable) {
@@ -190,7 +224,7 @@ object QnnHubert {
                     sum += ab / kotlin.math.sqrt(aa * b2 + 1e-30); m++
                 }
                 sum / maxOf(m, 1)
-            }.onFailure { L.e("NPU HuBERT 校验出错", it); markBad(src, "校验出错：${it.message ?: it.javaClass.simpleName}") }.getOrNull()
+            }.onFailure { L.e("NPU HuBERT 校验出错 ${qnnErrName(it.message)}", it); markBad(src, "校验出错：${qnnErrName(it.message).ifEmpty { it.message ?: it.javaClass.simpleName }}") }.getOrNull()
             if (cos == null || cos.isNaN()) { s.close(); return null }
             val ok = cos >= CHECK_COS
             val why = "与 CPU 版平均余弦相似度 ${"%.4f".format(cos)}（阈值 $CHECK_COS）"

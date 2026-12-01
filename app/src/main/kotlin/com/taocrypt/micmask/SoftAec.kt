@@ -52,6 +52,8 @@ class SoftAec(private val log: (Char, String) -> Unit) {
     /** 最近一次读到的 AEC3 指标（每 10 帧读一次，给兜底判断用）；未读到为 NaN / -1 */
     var lastErle = Float.NaN; private set
     var lastDelayMs = -1; private set
+    /** round16：每读到一次新指标 +1（参考预延迟按新读数步进） */
+    var metricSeq = 0; private set
     private var metricTick = 0
 
     // 统计（由调用方定时取一次 [report] 后清零）：每帧 render+analyze+process 耗时；参考 / 麦克风处理前后能量（int16 刻度）
@@ -124,7 +126,7 @@ class SoftAec(private val log: (Char, String) -> Unit) {
             if (++metricTick >= 10) {
                 metricTick = 0
                 val m = ec!!.getMetrics()
-                lastErle = m.echoReturnLossEnhancement.toFloat(); lastDelayMs = m.delayMs
+                lastErle = m.echoReturnLossEnhancement.toFloat(); lastDelayMs = m.delayMs; metricSeq++
             }
             var eo = 0.0
             for (i in 0 until FRAME) eo += out[i].toDouble() * out[i]

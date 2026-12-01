@@ -43,12 +43,23 @@ object Beacon {
         val sponsorPublicKey: String = SponsorSig.DEFAULT_KEY,
         /** versionName，只用于后台统计显示真实版本号；为空时自动读 PackageInfo.versionName */
         val versionName: String? = null,
+        /**
+         * 上报前合并同名且 props 完全相同的事件（props 加 `_n` 条数、`_te` 最后时间），省服务端写入。
+         * 需要服务端支持 `_n` / `_te`；后台开关 `beacon_coalesce` 设为 false 可远程关闭。
+         */
+        val coalesce: Boolean = true,
     )
 
     private const val TAG = "Beacon"
     private const val SESSION_TIMEOUT = 30 * 60_000L
     private const val MAX_QUEUE = 500
     private const val BATCH = 50
+    /** 定时上报间隔。另外：进入后台、队列满 [BATCH] 条（合并后）、调用 [flush] 时立即上报；队列每次 track 都落盘，进程被杀不丢 */
+    private const val FLUSH_INTERVAL_S = 300L
+    /** 启动时本地有残留事件（上次没来得及发）时，多久后补发 */
+    private const val LEFTOVER_DELAY_S = 30L
+    /** 单次请求体上限，留余量低于服务端 LIMITS.bodyBytes（16 KB），超了服务端回 413 会整批丢弃 */
+    private const val MAX_BODY = 15_000
 
     private val io = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "beacon").apply { isDaemon = true } }
     private val main = Handler(Looper.getMainLooper())
@@ -76,9 +87,12 @@ object Beacon {
         }
         opts = options
         prefs.getString("config", null)?.let { runCatching { config = BeaconConfig(JSONObject(it)) } }
-        io.execute { loadQueue() }
+        io.execute {
+            loadQueue()
+            if (synchronized(queue) { queue.isNotEmpty() }) io.schedule({ flushNow() }, LEFTOVER_DELAY_S, TimeUnit.SECONDS)
+        }
         (app as? Application)?.registerActivityLifecycleCallbacks(Lifecycle)
-        io.scheduleWithFixedDelay({ flushNow() }, 30, 30, TimeUnit.SECONDS)
+        io.scheduleWithFixedDelay({ flushNow() }, FLUSH_INTERVAL_S, FLUSH_INTERVAL_S, TimeUnit.SECONDS)
     }
 
     // ---------------- 统计 ----------------
@@ -148,11 +162,7 @@ object Beacon {
             }
         }
         val e = JSONObject().put("n", name).put("t", now).put("p", p)
-        io.execute {
-            synchronized(queue) { queue.add(e); while (queue.size > MAX_QUEUE) queue.removeAt(0) }
-            saveQueue()
-            if (queue.size >= BATCH) flushNow()
-        }
+        io.execute { enqueue(e) }
     }
 
     /**
@@ -460,20 +470,59 @@ object Beacon {
         @Suppress("DEPRECATION") app.packageManager.getPackageInfo(app.packageName, 0).versionName
     }.getOrNull().orEmpty().also { vnCache = it }
 
+    /** 只在 io 线程调用 */
+    private fun enqueue(e: JSONObject) {
+        val size = synchronized(queue) {
+            queue.add(e)
+            if (queue.size > MAX_QUEUE) compactLocked()
+            while (queue.size > MAX_QUEUE) queue.removeAt(0)
+            if (queue.size >= BATCH) compactLocked()
+            queue.size
+        }
+        saveQueue()
+        if (size >= BATCH) flushNow()
+    }
+
+    private fun coalesceOn(o: Options) = o.coalesce && config?.flag("beacon_coalesce", true) != false
+
+    /** 合并队列里可合并的事件（持有 queue 锁时调用）；返回是否有变化 */
+    private fun compactLocked(): Boolean {
+        val o = opts ?: return false
+        if (!coalesceOn(o) || queue.size < 2) return false
+        val merged = Coalesce.merge(queue)
+        if (merged === queue || merged.size == queue.size) return false
+        queue.clear(); queue.addAll(merged)
+        return true
+    }
+
+    /** 取队首一批：最多 [BATCH] 条，且序列化后不超过 [budget] 字节（至少取 1 条） */
+    private fun takeBatch(budget: Int): List<JSONObject> = synchronized(queue) {
+        val out = ArrayList<JSONObject>(minOf(BATCH, queue.size))
+        var bytes = 0
+        for (e in queue) {
+            if (out.size >= BATCH) break
+            val len = e.toString().length + 1
+            if (out.isNotEmpty() && bytes + len > budget) break
+            out.add(e); bytes += len
+        }
+        out
+    }
+
     private fun flushNow() {
         val o = opts ?: return
         val full = isAnalyticsEnabled()
         if (!full && !isEssentialEnabled()) return
         if (!full) dropQueued()
+        if (synchronized(queue) { compactLocked() }) saveQueue()
         while (true) {
-            val batch = synchronized(queue) { queue.take(BATCH) }
-            if (batch.isEmpty()) return
-            val body = JSONObject()
+            val head = JSONObject()
                 .put("iid", installId()).put("sid", sessionId.ifEmpty { "s" + installId() })
                 .put("ver", o.versionCode).put("vn", versionName(o)).put("ch", o.channel)
                 .put("os", if (full) Build.VERSION.RELEASE ?: "" else "").put("dev", if (full) Build.MODEL ?: "" else "")
                 .put("lang", Locale.getDefault().toLanguageTag())
-                .put("ev", JSONArray(batch))
+            val batch = takeBatch(MAX_BODY - head.toString().length - 8)
+            if (batch.isEmpty()) return
+            val body = head.put("ev", JSONArray(batch))
             val code = runCatching { Http.request("${o.baseUrl}/v1/${o.appId}/events", "POST", o.clientKey, body.toString()).code }.getOrDefault(-1)
             // 2xx 或 4xx（数据本身有问题，重试也没用）都移出队列；429/5xx/网络错误留到下次
             if (code in 200..299 || (code in 400..499 && code != 429)) {
@@ -492,7 +541,13 @@ object Beacon {
         val a = JSONArray(queueFile.readText())
         synchronized(queue) { for (i in 0 until a.length()) a.optJSONObject(i)?.let { queue.add(it) } }
     }
-    private fun saveQueue() = runCatching { queueFile.writeText(JSONArray(synchronized(queue) { queue.toList() }).toString()) }
+    /** 先写临时文件再改名（原子替换）：写到一半进程被杀也不会留下损坏的队列文件 */
+    private fun saveQueue() = runCatching {
+        val text = JSONArray(synchronized(queue) { queue.toList() }).toString()
+        val tmp = File(app.filesDir, "beacon_queue.json.tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(queueFile)) { queueFile.writeText(text); tmp.delete() }
+    }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
     private fun log(m: String) { if (opts?.debug != false) Log.d(TAG, m) }

@@ -928,6 +928,15 @@ class InjectorService : Binder {
         Build.MANUFACTURER.contains("vivo", true) || Build.BRAND.contains("iqoo", true)
     /** round8 P0-a：最近一次「只重建本机录音」（换源，不重新注册策略）的时刻；之后 2 s 内目标被挪到真麦就立即重新接管（不限通话中） */
     @Volatile private var ownOnlyNs = 0L
+    /**
+     * round16 第 11 项（vivo，douyin-retest 21:54:56）：本机源 7 与目标源 7 共用一路通话输入（VOIP_TX）时，换掉本机源 7 之后
+     * 目标仍挂在那条共用输入上，系统报设备 25（注入通道），但抖音录到的整条是原声 → 推断设备号不可信（共用输入实际仍在机身麦）。
+     * alpha.18 之前「重新注册注入策略」能让目标重新打开到注入通道（old-dy 18:03:04 实测）。所以本机换源重建后，
+     * 目标还在录就重新注册一次策略（快速重新接管：先建新再撤旧）。非 0 = 本机换源重建完成的时刻
+     */
+    @Volatile private var shareRetakeNs = 0L
+    /** round16 P1-c：本次变声已做过停麦诊断的目标 uid（liveLoop 线程用） */
+    private val p1cDone = HashSet<Int>()
     @Volatile private var ownOnlyTgDev = ""
     @Volatile private var ownOnlyLogged = false
     /** round8 P1-b：最近一次重建录音的时刻；之后 1.5 s 内的断流不算进自动降档 */
@@ -1918,6 +1927,9 @@ class InjectorService : Binder {
     private val monZeros = ShortArray(SR / 10)
     /** AEC 兜底半双工压低；liveLoop 线程用 */
     private val aecDuck = com.taocrypt.micmask.AecDuck()
+    /** round16：参考预延迟（外放有系统未报告的出声延迟时，按 AEC3 估计延迟把参考往后推）；liveLoop 线程用 */
+    private val aecPre = com.taocrypt.micmask.AecPreDelay()
+    private var aecPreSeq = -1
 
     /**
      * 兜底是否适用：外放（耳返 AudioTrack 实际路由到扬声器/听筒；取不到路由时看有没有耳机），
@@ -1981,10 +1993,10 @@ class InjectorService : Binder {
         }
         slog('I', "AEC${if (tag.isEmpty()) "" else "（$tag）"}：$r | 参考对齐：出声位置=$srcS getTimestamp出声延迟 平均/最小/最大 $tsLat 录音时刻=$capS 提前 ${AEC_REF_LEAD_MS}ms " +
             "排队补偿 $alignQ 微调 ${aecAlign.nudges} 次 重同步 ${aecAlign.resyncs} 次 补静音 ${ms(aecAlign.zeroed)}ms " +
-            "未写补零 ${ms(aecAlign.missing)}ms | 耳返：排队 平均/最小/最大 $qs ms（目标 $MON_TARGET_MS）预填 ${q.prefills} 次 ${ms(q.prefillSamples)}ms " +
+            "未写补零 ${ms(aecAlign.missing)}ms 预延迟 ${aecPre.preMs}ms（调整 ${aecPre.changes} 次）| 耳返：排队 平均/最小/最大 $qs ms（目标 $MON_TARGET_MS）预填 ${q.prefills} 次 ${ms(q.prefillSamples)}ms 等播放头少写 ${ms(q.waitTrimmed)}ms " +
             "削减 ${ms(q.trimmedSamples)}ms 欠载 ${if (dUr >= 0) "$dUr" else "?"} 次 丢写 $aecMonPartial 次 ${ms(aecMonDrop)}ms | 兜底：$duck | 输出积压 ${ms(outRing.size().toLong())}ms")
         aecMonDrop = 0L; aecMonPartial = 0
-        aecAlign.clearCounters(); q.clearStats(); d.clearStats()
+        aecAlign.clearCounters(); q.clearStats(); d.clearStats(); aecPre.clearCounters()
         aecAlignSum = 0L; aecAlignN = 0; aecAlignMin = Long.MAX_VALUE; aecAlignMax = 0L
         aecTsFrames = 0; aecHeadFrames = 0; aecCapTsFrames = 0; aecCapEstFrames = 0
         aecTsLatSum = 0L; aecTsLatN = 0; aecTsLatMin = Long.MAX_VALUE; aecTsLatMax = 0L; aecTsDiffSum = 0L
@@ -2036,7 +2048,8 @@ class InjectorService : Binder {
             val ur = if (Build.VERSION.SDK_INT >= 24) runCatching { t.underrunCount }.getOrDefault(-1) else -1
             val underran = ur >= 0 && monUnderLast >= 0 && ur > monUnderLast
             if (ur >= 0) monUnderLast = ur
-            monQ.plan(queued, underran, n)
+            // round16：播放头还没走（新 AudioTrack 头几十 ms）时不预填、限量写，走了才预填；开始后 300 ms 内的排队不计入统计
+            monQ.plan(queued, underran, n, headMoving = head > 0)
             var pre = monQ.prefill
             while (pre > 0) {
                 val zw = t.write(monZeros, 0, minOf(pre, monZeros.size), AudioTrack.WRITE_NON_BLOCKING)
@@ -2122,7 +2135,7 @@ class InjectorService : Binder {
         var watchdog: Thread? = null
         try {
             resetLiveWrite()
-            avoidVoip = false; ownLoopReq = 0; ownLoopTries = 0; ownLoopLastNs = 0L; micShareTried.clear(); micShareGaveUp = false
+            avoidVoip = false; ownLoopReq = 0; ownLoopTries = 0; ownLoopLastNs = 0L; micShareTried.clear(); micShareGaveUp = false; shareRetakeNs = 0L; p1cDone.clear()
             val minBuf = android.media.AudioRecord.getMinBufferSize(SR,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val bufBytes = maxOf(minBuf, SR / 50 * 2 * 2)
@@ -2457,8 +2470,66 @@ class InjectorService : Binder {
                 liveSource = back
                 return if (rebuildRec("方案无法判定，退回原录音源", count = false)) 1 else -1
             }
+            /**
+             * round16 P1-c：目标被静音、换源全部无效 / 已知无解时，停本机麦 1 s 做一次诊断：本机不录音时目标是否解除静音
+             * （区分「本机录音导致对方被系统静音（并发录音仲裁）」与「与本机录音无关」）。每个目标应用每次变声只做一次；
+             * 运营商电话 / 网络通话中不做；目标此刻本来就收不到声音，停麦期间注入照常按 10 ms 节拍写（变声缓冲里剩的 + 抖动），不断流。
+             */
+            fun micOffDiag(why: String) {
+                val r0 = rec ?: return
+                val mode = runCatching { am?.mode ?: -9 }.getOrDefault(-9)
+                if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) { slog('I', "停麦诊断[P1-c]：跳过（音频模式 $mode 通话中）"); return }
+                val su = silencedTargetUids().filter { it !in p1cDone }
+                if (su.isEmpty()) return
+                p1cDone += su
+                val pk = su.joinToString(",") { "${pkgOfUid(it)}(uid $it)" }
+                val bStop = java.util.concurrent.atomic.AtomicBoolean(false)
+                val br = Thread({
+                    val n = SR / 100
+                    val mono = ShortArray(n); val bytes = ByteArray(n * FRAME_BYTES); val rr = java.util.Random()
+                    var next = System.nanoTime()
+                    while (!bStop.get() && running) {
+                        val k = if (liveExternal) outRing.read(mono, 0, n) else 0
+                        for (i in k until n) mono[i] = (rr.nextInt(5) - 2).toShort()
+                        for (i in 0 until n) {
+                            val v = mono[i].toInt(); val o = i * FRAME_BYTES
+                            val lo = (v and 0xff).toByte(); val hi = ((v shr 8) and 0xff).toByte()
+                            bytes[o] = lo; bytes[o + 1] = hi; bytes[o + 2] = lo; bytes[o + 3] = hi
+                        }
+                        if (!writeOutLive(bytes, mono)) break
+                        next += 10_000_000L
+                        val d = next - System.nanoTime()
+                        if (d > 0) java.util.concurrent.locks.LockSupport.parkNanos(d) else if (d < -100_000_000L) next = System.nanoTime()
+                    }
+                }, "micmask-p1c-bridge").apply { isDaemon = true; start() }
+                val t0 = System.nanoTime()
+                var freedMs = -1L; var stillRec = true
+                curRec = null   // 看门狗不把停麦当成「读不到麦克风」
+                val stopped = runCatching { r0.stop() }.isSuccess
+                try {
+                    while (running && System.nanoTime() - t0 < 1_000_000_000L) {
+                        runCatching { Thread.sleep(100) }
+                        val nowSil = silencedTargetUids()
+                        stillRec = recordingTargetUids().any { it in su }
+                        if (su.none { it in nowSil }) { if (freedMs < 0) freedMs = (System.nanoTime() - t0) / 1_000_000 } else freedMs = -1L
+                    }
+                } finally {
+                    val restarted = runCatching { r0.startRecording(); r0.recordingState == android.media.AudioRecord.RECORDSTATE_RECORDING }.getOrDefault(false)
+                    bStop.set(true); runCatching { br.join(500) }
+                    lastReadNs = System.nanoTime(); if (rec === r0) curRec = r0
+                    val verdict = when {
+                        !stopped -> "停麦失败，无结论"
+                        !stillRec -> "目标在诊断期间停止录音，无结论"
+                        freedMs >= 0 -> "本机停麦 ${freedMs} ms 后目标解除静音 → 判定：是本机录音导致目标被系统静音（并发录音仲裁），这类应用请用传音（电脑发送、手机只接收）或进程内供音"
+                        else -> "本机停麦 1 s 目标仍被静音 → 判定：与本机录音无关（系统 / 厂商对该应用的录音策略、隐私开关或其他应用占麦）"
+                    }
+                    slog('W', "停麦诊断[P1-c]（$why）：目标 $pk，录音源 $liveSource；$verdict；恢复本机录音=${if (restarted) "成功" else "失败，重建"}；${recDetail()}")
+                    if (!restarted) rebuildRec("停麦诊断后恢复本机录音失败", count = false)
+                }
+            }
             fun tsGiveUp(why: String): Int {
                 tsChk = -1
+                micOffDiag(why)
                 if (vivoDev) {
                     val su = silencedTargetUids()
                     tsGaveUpUids += su; tsGaveUpUids += recordingTargetUids()
@@ -2501,7 +2572,7 @@ class InjectorService : Binder {
             val aecBuf = ShortArray(hop); val aecRef = ShortArray(hop); val aecTmp = ShortArray(hop)
             var aecWhy: String? = "未开"; var aecStatT = System.nanoTime(); var aecRunT = 0L
             aecMonDrop = 0L; aecMonPartial = 0; aecMonUnderBase = -1
-            aecAlign.clearCounters(); monQ.clearStats(); aecDuck.reset(); aecDuck.clearStats()
+            aecAlign.clearCounters(); monQ.clearStats(); aecDuck.reset(); aecDuck.clearStats(); aecPre.reset(); aecPre.clearCounters(); aecPreSeq = -1
             aecAlignSum = 0L; aecAlignN = 0; aecAlignMin = Long.MAX_VALUE; aecAlignMax = 0L
             aecTsFrames = 0; aecHeadFrames = 0; aecCapTsFrames = 0; aecCapEstFrames = 0
             aecTsLatSum = 0L; aecTsLatN = 0; aecTsLatMin = Long.MAX_VALUE; aecTsLatMax = 0L; aecTsDiffSum = 0L
@@ -2588,7 +2659,7 @@ class InjectorService : Binder {
                         if (a != 1 && !agc.enabled) agcFor(a, lvlHist.maxOrNull()?.takeIf { it > -60f } ?: -32f)
                         if (vivoDev) { ownOnlyTgDev = tgDevs(); ownOnlyLogged = false }
                         if (!rebuildRec("本机录音串进注入通道", count = false)) return
-                        if (vivoDev) ownOnlyNs = System.nanoTime()
+                        if (vivoDev) { ownOnlyNs = System.nanoTime(); shareRetakeNs = ownOnlyNs }
                         continue
                     }
                     if (rec != null && olr == 3) {
@@ -2869,6 +2940,7 @@ class InjectorService : Binder {
                                 slog('W', "目标应用被系统静音${recDetail()}：${sp.entries.joinToString(",") { "${it.value}(uid ${it.key})" }} ${if (rec0) "是 vivo 系统录音机" else "已记录为换源全部无效"}，本机开麦时无法解除，跳过 2.1.0 方式与换源方案，保持录音源 $liveSource（无障碍=$a11yOn）；请用传音（电脑发送变声、手机只接收注入）")
                                 micHint = if (rec0) HINT_SYS_REC else HINT_HOPELESS
                                 tgtSilSec = 0
+                                if (tsChk < 0) micOffDiag("已知无解的应用")
                                 if (tsChk >= 0) {
                                     val r = tsGiveUp("被静音的是已知无解的应用")
                                     micHint = if (rec0) HINT_SYS_REC else HINT_HOPELESS
@@ -3103,8 +3175,10 @@ class InjectorService : Binder {
                                 aecTsLatSum += lat; aecTsLatN++; aecTsLatMin = minOf(aecTsLatMin, lat); aecTsLatMax = maxOf(aecTsLatMax, lat)
                                 if (hd >= 0) aecTsDiffSum += hd - tsNow
                             }
-                            if (tsAt >= 0) { aecTsFrames++; aecAlign.read(aecRef, hop, tsAt, smooth = true) }
-                            else { aecHeadFrames++; aecAlign.read(aecRef, hop, hd) }
+                            // round16：参考预延迟（默认 0；只有 AEC3 估计延迟长期很大且不收敛时才 > 0）
+                            val preS = aecPre.preMs * SR / 1000L
+                            if (tsAt >= 0) { aecTsFrames++; aecAlign.read(aecRef, hop, (tsAt - preS).coerceAtLeast(0L), smooth = true) }
+                            else { aecHeadFrames++; aecAlign.read(aecRef, hop, if (hd >= 0) (hd - preS).coerceAtLeast(0L) else hd) }
                             val lq = aecAlign.lastQueue
                             aecAlignSum += lq; aecAlignN++; aecAlignMin = minOf(aecAlignMin, lq); aecAlignMax = maxOf(aecAlignMax, lq)
                         } else java.util.Arrays.fill(aecRef, 0.toShort())
@@ -3126,6 +3200,12 @@ class InjectorService : Binder {
                                 slog(if (aecDuck.engaged) 'W' else 'I', if (aecDuck.engaged)
                                     "AEC 兜底：参考有声时 ERLE 持续 < 3 dB（当前 ${"%.1f".format(erle)} dB，参考 ${"%.0f".format(refDb)} dB），之后只在麦克风明显跟着外放走（回声主导）时压低麦克风最多 ${"%.0f".format(aecDuck.maxDuckDb)} dB；你说话时不压"
                                     else "AEC 兜底：解除（${if (!aecDuckAllowed) "已不是外放/已关" else "ERLE 回升到 ${"%.1f".format(erle)} dB"}）")
+                            }
+                            // round16：参考预延迟按 AEC3 新读数步进（只在外放、参考有声时计数）
+                            if (sa.metricSeq != aecPreSeq) {
+                                aecPreSeq = sa.metricSeq
+                                if (aecPre.step(sa.lastDelayMs, sa.lastErle, refDb >= -50f, aecDuckAllowed))
+                                    slog('W', "AEC 参考预延迟 → ${aecPre.preMs} ms（${aecPre.lastWhy}；外放出声可能有系统没报告的延迟，参考按此再往后推）")
                             }
                             val g1 = aecDuck.gainDb
                             if (g0 < 0f || g1 < 0f) {
@@ -3156,7 +3236,7 @@ class InjectorService : Binder {
                     }
                 } else if (aecWhy != "未开") {
                     if (aecWhy == "工作中") aecReport("关闭前")
-                    softAec?.release(); softAec = null; aecPrevRef.clear(); aecDuck.reset()
+                    softAec?.release(); softAec = null; aecPrevRef.clear(); aecDuck.reset(); aecPre.reset(); aecPreSeq = -1
                     slog('I', "AEC：已关闭"); aecWhy = "未开"
                 }
                 if (vpEnState == 1 && rec != null) vpEnrollFeed(mic, hop)
@@ -3561,6 +3641,17 @@ class InjectorService : Binder {
         if (ownRec != null && ownDev == sub && liveSource != android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION && !micShareGaveUp && ownLoopReq == 0) {
             if (now - ownLoopLastNs >= 1_500_000_000L) { ownLoopLastNs = now; ownLoopTries++; ownLoopReq = 3 }
             return
+        }
+        // round16 第 11 项（vivo）：本机从共用的源 7 换走后 0.3 s，目标还在录 → 重新注册一次策略，让目标从共用的通话输入重新打开到注入通道。
+        // 不看目标报的设备号（共用输入时报 25 也可能实际在机身麦，抖音第一条整条原声）
+        val sr0 = shareRetakeNs
+        if (vivoDev && sr0 != 0L && now - sr0 >= 300_000_000L) {
+            shareRetakeNs = 0L
+            if (now - sr0 <= 3_000_000_000L && retakeCount < 2) {
+                retakeCount++; retakeLastNs = now; ownOnlyNs = 0L; ownOnlyLogged = true
+                quickRetake("本机已从共用的通话输入（源 7）换走，目标 [${tgDevs()}] 仍挂在那条输入上（报的设备号不可信），重新注册注入策略让目标重新打开到注入通道（第 $retakeCount 次）${recDetail()}")
+                return
+            }
         }
         // round8 P0-a（vivo）：只重建本机录音（换源）后 2 s 内，目标（没被静音）被系统挪到真麦 → 立即重新接管，不限通话中
         // （selftest-silent 09:28:31：本机源 1 → 9 重建后抖音从设备 25 换到 15，音频模式 0，alpha.19 只在通话中才接管 → 录到原声）

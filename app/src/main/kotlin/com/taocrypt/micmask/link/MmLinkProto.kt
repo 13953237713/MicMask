@@ -388,6 +388,9 @@ object MmNet {
         }
         val kind = when {
             vpn.isNotEmpty() || byDisplay != null || n.startsWith("tun") || n.startsWith("tap") || n.startsWith("ppp") || n.startsWith("wg") || n.startsWith("ipsec") || n.startsWith("utun") -> "vpn"
+            // round16：新版 JDK 在 Windows 上把接口名写成「类型_序号」，iftype53_* = IF_TYPE_PROP_VIRTUAL（Wintun / TAP 等虚拟隧道网卡），
+            // 显示名里没有可认的关键字时也算隧道（与 Android 上 tunN 一律算 VPN 同口径）
+            n.startsWith("iftype53") -> "vpn"
             p2p && !n.startsWith("rmnet") && !n.startsWith("ccmni") && !n.startsWith("pdp") && !n.startsWith("v4-rmnet") -> "vpn"
             n.startsWith("wlan") && n != "wlan1" || n.startsWith("wifi") -> "wifi"
             n.startsWith("ap") || n.startsWith("swlan") || n == "wlan1" || n.startsWith("softap") -> "hotspot"

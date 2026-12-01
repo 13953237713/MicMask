@@ -177,6 +177,7 @@ fun testNetHelpers() {
     check("网卡类型 Tailscale", MmNet.kindOf("tun0", "100.101.2.3") == ("vpn" to "Tailscale") && MmNet.kindOf("tailscale0", "100.64.0.1").second == "Tailscale")
     check("网卡类型 ZeroTier", MmNet.kindOf("ztabcdef12", "172.23.1.2") == ("vpn" to "ZeroTier"))
     check("网卡类型 EasyTier", MmNet.kindOf("tun0", "10.144.144.3") == ("vpn" to "EasyTier") && MmNet.kindOf("et_abc", "10.0.0.2").second == "EasyTier")
+    check("网卡类型 Windows 虚拟网卡 iftype53（round16）", MmNet.kindOf("iftype53_32768", "10.126.126.1") == ("vpn" to "") && MmNet.kindOf("iftype53_32769", "10.126.126.1", "EasyTier").second == "EasyTier" && MmNet.kindOf("ethernet_32774", "192.168.92.1").first == "ethernet")
     check("网卡类型 普通", MmNet.kindOf("wlan0", "192.168.1.9").first == "wifi" && MmNet.kindOf("eth0", "192.168.1.9") == ("ethernet" to "") && MmNet.kindOf("tun1", "10.8.0.2") == ("vpn" to "") && MmNet.kindOf("rmnet_data0", "10.1.2.3").first == "cellular")
     check("CGNAT 判定", MmNet.isCgnat("100.64.0.1") && MmNet.isCgnat("100.127.255.1") && !MmNet.isCgnat("100.128.0.1") && !MmNet.isCgnat("10.0.0.1"))
     check("跨网段判定", !MmNet.looksRemote("192.168.3.4") && MmNet.looksRemote("10.144.144.2") && MmNet.looksRemote("100.100.1.1") && !MmNet.looksRemote("127.0.0.1"))

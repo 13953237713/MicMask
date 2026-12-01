@@ -753,7 +753,15 @@ class LiveRvc(private val open0: (String) -> Any?) {
      */
     fun hotSwap(onLog: (String) -> Unit, onLive: () -> Unit, stale: () -> Boolean): String? {
         if (!running || netG == null || hubert == null || rmvpe == null) return "推理没在运行"
-        if (shifting) return "正在自动换档"
+        // round16（TB323FU 换音色断流）：正在自动换档时以前直接退回「停下重载」（断流）。现在等换档结束（最多 8 s）再热切换
+        if (shifting) {
+            val tw = System.nanoTime()
+            while (shifting && running && !stale() && System.nanoTime() - tw < 8_000_000_000L) runCatching { Thread.sleep(50) }
+            if (stale()) return ""
+            if (shifting) return "正在自动换档（等了 8 s 没结束）"
+            L.i("live 热切换：等自动换档结束 ${(System.nanoTime() - tw) / 1_000_000}ms 后再换")
+            if (!running || netG == null) return "推理没在运行"
+        }
         shifting = true   // 换的过程中不触发自动降档（降档也会换合成器会话）
         try { return hotSwap0(onLog, onLive, stale) } finally { shifting = false }
     }
@@ -785,7 +793,19 @@ class LiveRvc(private val open0: (String) -> Any?) {
             L.i("live 热切换：加载 $pick ${((f as? File)?.length() ?: 0L) shr 20}MB 用时 ${ms(tl)}ms（${if (cached) "测速缓存" else "无测速缓存，沿用当前块长对应文件"}）")
             val ne = embOf(ns)
             if (ne == 256 && hubert?.outputNames?.contains("feat9") == false) return "RVC v1 音色需要新版基础模型"
-            if (ne != emb && hubertNpu) return "NPU HuBERT 与新音色特征维度不同"
+            // round16：开着 NPU HuBERT 又切到特征维度不同的音色（v1 ↔ v2），以前退回「停下重载」（断流）。
+            // 现在后台另开一份 CPU HuBERT，与新合成器一起在块边界换上（NPU HuBERT 只按原维度校验过，本次运行改用 CPU，下次开始变声再试 NPU）
+            val cpuHub: OrtSession? = if (ne != emb && hubertNpu) {
+                val hf = open(ModelStore.HUBERT) as? File ?: return "NPU HuBERT 与新音色特征维度不同（缺 CPU HuBERT 文件）"
+                val th = System.nanoTime()
+                val h = try { OrtLoad.create(env, hf) { OrtSession.SessionOptions().apply { setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); setIntraOpNumThreads(effF); setInterOpNumThreads(1) } } }
+                        catch (t: Throwable) { L.e("live 热切换：加载 CPU HuBERT 失败", t); return "NPU HuBERT 与新音色特征维度不同（加载 CPU HuBERT 失败）" }
+                if (ne == 256 && "feat9" !in h.outputNames) { runCatching { h.close() }; return "RVC v1 音色需要新版基础模型" }
+                L.i("live 热切换：新音色特征维度 $ne ≠ 当前 $emb 且在用 NPU HuBERT → 后台加载 CPU HuBERT 用时 ${ms(th)}ms，随新合成器一起换上")
+                h
+            } else null
+            val hubOwned = java.util.concurrent.atomic.AtomicBoolean(false)
+            try {
             val ph = FloatArray(T * ne) { (Math.random().toFloat() - 0.5f) }
             val pi = LongArray(T) { 120 }; val pf = FloatArray(T) { 300f }
             val cp = compatOf(ns)
@@ -803,8 +823,10 @@ class LiveRvc(private val open0: (String) -> Any?) {
             val st = java.util.concurrent.atomic.AtomicInteger(0)   // 0 等待 1 已换 2 调用方已放弃等待
             val done = java.util.concurrent.CountDownLatch(1)
             var oldS: OrtSession? = null; var oldV: VocPath? = null
+            val oldHub = java.util.concurrent.atomic.AtomicReference<OrtSession?>(null)
             featExec.execute {
                 emb = ne; index = ix
+                if (cpuHub != null) { val oh = hubert; hubert = cpuHub; hubertNpu = false; oldHub.set(oh); runCatching { oh?.close() } }   // HuBERT 只在特征线程里用，这里关旧的安全
                 synExec.execute {
                     val os = netG; val ov = voc
                     netG = ns; voc = null; curName = pick; noB50Logged = false
@@ -816,12 +838,13 @@ class LiveRvc(private val open0: (String) -> Any?) {
                     done.countDown()
                 }
             }
-            owned = true
+            owned = true; hubOwned.set(true)
             if (!done.await(10, java.util.concurrent.TimeUnit.SECONDS) && st.compareAndSet(0, 2)) {
                 L.w("live 热切换：流水线 10 s 没轮到换合成器（会在轮到时换上）")
                 return null
             }
             runCatching { oldV?.close() }; runCatching { oldS?.close() }
+            oldHub.get()?.let { L.i("live 热切换：已改用 CPU HuBERT（本次运行不再用 NPU HuBERT）") }
             if (index != null) L.i("live 检索索引：${ix?.ntotal} 条 × ${ix?.d} 维，${ix?.nlist} 簇，比例 $indexRate")
             L.i("live 特征维度 $emb（${if (emb == 256) "RVC v1" else "RVC v2"}）${if (cp != null) " 兼容模式" else ""}")
             val wantVoc = vocoder != 1 && cp == null && f is File
@@ -871,6 +894,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             L.i("live 热切换：声码器换成 ${best.first.kind}${if (forced != null) "（设置指定）" else "（${best.second}ms，ORT 整图 ${ortMs}ms）"}，后台准备用时 ${ms(tv)}ms（期间 ORT 整图出声）")
             if (pinBig) CpuPin.pinSelf("热切换声码器后")
             return null
+            } finally { if (!hubOwned.get()) runCatching { cpuHub?.close() } }
         } finally { if (!owned) runCatching { ns.close() } }
     }
 
@@ -1219,7 +1243,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         try {
             QnnHubert.run(env, s, z, featOut())
             repeat(3) { val a = System.nanoTime(); QnnHubert.run(env, s, z, featOut()); ms += System.nanoTime() - a }
-        } catch (e: Throwable) { runCatching { s.close() }; QnnHubert.markBad(f, "试跑出错：${e.message ?: e.javaClass.simpleName}"); hubNpuNote = "HuBERT NPU：本机不支持"; throw e }
+        } catch (e: Throwable) { runCatching { s.close() }; QnnHubert.markBad(f, "试跑出错：${QnnHubert.qnnErrName(e.message).ifEmpty { e.message ?: e.javaClass.simpleName }}"); hubNpuNote = "HuBERT NPU：本机不支持"; throw e }
         ms /= 3_000_000
         L.i("live NPU HuBERT 就绪：${ms}ms（CPU ${hubMs}ms），用时 ${(System.nanoTime() - t) / 1_000_000}ms")
         if (hubMs > 0 && ms >= hubMs) { L.w("live NPU HuBERT 不比 CPU 快，不用"); s.close(); return featMs }
