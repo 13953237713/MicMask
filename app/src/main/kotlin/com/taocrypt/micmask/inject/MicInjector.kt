@@ -118,6 +118,39 @@ object MicInjector {
         if (rootOk) L.i("ROOT 环境：" + suExec("for d in /data/adb/magisk /data/adb/ksu /data/adb/ap; do [ -e \$d ] && echo -n \"\$d \"; done; su -v 2>&1 | head -1; echo; su 2000 -c id 2>&1 | head -1; getenforce").replace("\n", " | "))
         return rootOk
     }
+    /**
+     * round10 P1（模块 2.0）：进程内供音白名单里正在运行、且主进程启动早于加入白名单的应用（Zygisk 只在 fork 时读白名单，这些主进程没被加载）。
+     * addedAt：包名 → 加入白名单的时刻（System.currentTimeMillis）。需要 root；读不到返回空。
+     */
+    fun zygStaleRunning(addedAt: Map<String, Long>): List<String> {
+        if (addedAt.isEmpty()) return emptyList()
+        val pkgs = addedAt.keys.filter { it.matches(Regex("[A-Za-z0-9_.]+")) }
+        if (pkgs.isEmpty()) return emptyList()
+        val out = suExec("for n in ${pkgs.joinToString(" ")}; do for p in \$(pidof \$n 2>/dev/null); do echo \"P|\$n|\$(cat /proc/\$p/stat 2>/dev/null)\"; done; done; echo \"U|\$(cut -d' ' -f1 /proc/uptime)\"")
+        val up = out.lineSequence().firstOrNull { it.startsWith("U|") }?.removePrefix("U|")?.trim()?.toDoubleOrNull() ?: return emptyList()
+        val tck = runCatching { android.system.Os.sysconf(android.system.OsConstants._SC_CLK_TCK) }.getOrDefault(100L).coerceAtLeast(1L)
+        val now = System.currentTimeMillis()
+        val res = LinkedHashSet<String>()
+        for (l in out.lineSequence().filter { it.startsWith("P|") }) {
+            val a = l.split('|', limit = 3); if (a.size < 3) continue
+            // /proc/pid/stat：comm 在括号里，其后第 20 个字段（总第 22 个）是启动时刻（开机后 clock ticks）
+            val tail = a[2].substringAfterLast(')').trim().split(' ')
+            val st = tail.getOrNull(19)?.toLongOrNull() ?: continue
+            val startWall = now - ((up - st.toDouble() / tck) * 1000).toLong()
+            val added = addedAt[a[1]] ?: continue
+            if (startWall < added - 2000) res += a[1]
+        }
+        L.i("进程内供音：检查已在运行的目标 ${pkgs.size} 个 → 需重启 ${res.joinToString().ifEmpty { "无" }}")
+        return res.toList()
+    }
+    /** round10：经 root 结束（am force-stop）这些应用，返回失败说明（null = 成功） */
+    fun forceStopPkgs(pkgs: Collection<String>): String? {
+        val ok = pkgs.filter { it.matches(Regex("[A-Za-z0-9_.]+")) }
+        if (ok.isEmpty()) return null
+        val out = suExec(ok.joinToString("; ") { "am force-stop $it" } + "; echo MM_OK")
+        L.i("进程内供音：一键重启（am force-stop）${ok.joinToString()} → ${out.replace("\n", " ").take(200)}")
+        return if (out.contains("MM_OK")) null else out.take(200)
+    }
     private fun suExec(cmd: String): String = runCatching {
         val p = ProcessBuilder("su", "-c", cmd).start()
         val out = p.inputStream.bufferedReader().readText() + p.errorStream.bufferedReader().readText()
@@ -746,7 +779,7 @@ object MicInjector {
                         // shell 侧 micHint 原文（供 i18n_check）：tr("没有收到麦克风数据，正在重建录音") tr("采集到的是纯静音（麦克风可能被系统静音或被占用）") tr("麦克风被系统静音（其他应用可能占用了录音）") tr("通话占用了降噪录音，已自动改用原始麦克风") tr("麦克风只录到静音，正在换录音方式") tr("麦克风只录到静音：请检查系统的麦克风权限/隐私开关，或在设置里换录音方式")
                         // alpha.18 换源提示：tr("目标被系统静音，已切换方案：原始麦克风 + 无障碍登记") tr("目标被系统静音，已切换方案：无障碍录音") tr("目标被系统静音，已切换方案：未处理录音 + 无障碍登记") tr("目标被系统静音，已切换方案：原始麦克风") tr("目标仍被系统静音：已试过的录音方式都无法解除") tr("本机录音被路由进注入通道，已改用原始麦克风")
                         // round9（alpha.21）：tr("此机系统录音机在本机开麦时会被系统静音，请用传音（电脑发送变声、手机只接收注入）") tr("此应用在本机开麦时会被系统静音（换录音方式无效），请用传音（电脑发送变声、手机只接收注入）")
-                        (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + tr(it) } ?: "") +
+                        (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + if (it.startsWith(InjectorService.ZYG_HINT_PREFIX)) tr("{0} 在录音但没有接入进程内供音：需重启这些应用（设置›进程内供音目标应用 可一键重启）", it.removePrefix(InjectorService.ZYG_HINT_PREFIX)) else tr(it) } ?: "") +
                         // shell 侧 note 原文（2.1.1-alpha.6，供 i18n_check）：tr("注入通道不再取声音（可能被游戏或系统接管），正在重建") tr("声纹聚焦：本机性能不足，已降级")
                         (kv["note"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + tr(it) } ?: "")) }
                     Thread.sleep(300)

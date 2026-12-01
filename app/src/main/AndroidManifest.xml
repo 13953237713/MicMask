@@ -72,12 +72,13 @@
             </intent-filter>
             <!-- 桌面长按图标：导出日志 / 安全模式（静态快捷方式，指向 :crash 进程，主界面闪退、强制停止后也能用） -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
-            <!-- 分享 / 打开方式：音频送去文件变声，.onnx/.zip 导入模型 -->
+            <!-- round10：分享 / 打开方式只留这一个入口「导入到 MicMask」（原 .SfxImport 别名已删除，其 mimeType 合并到这里），App 内按后缀分流 -->
             <intent-filter android:label="@string/share_label">
                 <action android:name="android.intent.action.SEND" />
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="audio/*" />
+                <data android:mimeType="audio/mpeg" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
@@ -89,36 +90,11 @@
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:mimeType="audio/*" />
+                <data android:mimeType="audio/mpeg" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/zip" />
             </intent-filter>
         </activity>
-        <!-- 第 6 轮：分享 / 打开方式里单独一项「导入到 MicMask 音效包」：mp3 等音频加进音效包，.mim3 导入为音效包（不进文件变声） -->
-        <activity-alias
-            android:name=".SfxImport"
-            android:targetActivity=".MainActivity"
-            android:exported="true"
-            android:label="@string/share_sfx_label">
-            <intent-filter android:label="@string/share_sfx_label">
-                <action android:name="android.intent.action.SEND" />
-                <action android:name="android.intent.action.SEND_MULTIPLE" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="audio/*" />
-                <data android:mimeType="audio/mpeg" />
-                <data android:mimeType="application/octet-stream" />
-                <data android:mimeType="application/zip" />
-            </intent-filter>
-            <intent-filter android:label="@string/share_sfx_label">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" />
-                <data android:scheme="file" />
-                <data android:mimeType="audio/*" />
-                <data android:mimeType="audio/mpeg" />
-                <data android:mimeType="application/octet-stream" />
-            </intent-filter>
-        </activity-alias>
 
         <!-- 崩溃提示 / 导出日志 / 安全模式：独立轻量进程，不初始化引擎、注入、插件（主进程启动即崩也能打开） -->
         <activity

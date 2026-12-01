@@ -130,6 +130,10 @@ import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Share
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Download
@@ -248,7 +252,7 @@ fun V2App(vm: MainViewModel) {
                     "tts" -> SubPage(tr("文字转语音"), { sub = null }) { TtsPage(vm, st) }
                     "file" -> SubPage(tr("文件变声"), { sub = null }) { FilePage(vm, st) }
                     "whitelist" -> SubPage(tr("目标应用"), { sub = null }) { WhitelistPage(vm) }
-                    "zygtargets" -> SubPage(tr("进程内供音目标应用"), { sub = null }) { WhitelistPage(vm, zyg = true) }
+                    "zygtargets" -> SubPage(tr("进程内供音目标应用"), { sub = null }) { WhitelistPage(vm, zyg = true, restart = st.zygRestart) }
                     "theme" -> SubPage(tr("外观"), { sub = null }) { ThemePage(ui) }
                     "about" -> SubPage(tr("关于"), { sub = null }) { AboutPage(vm, { sub = "logs" }, { sub = "mirrors" }, { sub = "disclaimer" }, { sub = "refs" }, { sub = "privacy" }, { sub = "feedback" }) }
                     "disclaimer" -> SubPage(tr("免责声明"), { sub = "about" }) { DisclaimerPage() }
@@ -264,6 +268,17 @@ fun V2App(vm: MainViewModel) {
             }
         }
         com.taocrypt.micmask.update.UpdateDialog(st.liveOn)
+        // round10：分享 / 打开方式进来的普通音频 → 二选一「文件变声 / 加入音效包」
+        if (st.shareAudioAsk.isNotEmpty()) {
+            fun go(r: String?) { r?.let { if (it == "@sfx") { sub = null; PageJump.go(2) } else sub = it } }
+            WindowDialog(show = true, title = tr("导入到 MicMask"), summary = tr("收到 {0} 个音频，要用来做什么？", st.shareAudioAsk.size),
+                onDismissRequest = { vm.shareAudioChoose(null) }) {
+                top.yukonga.miuix.kmp.basic.TextButton(tr("文件变声"), onClick = { go(vm.shareAudioChoose(true)) }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    colors = top.yukonga.miuix.kmp.basic.ButtonDefaults.textButtonColorsPrimary())
+                top.yukonga.miuix.kmp.basic.TextButton(tr("加入音效包"), onClick = { go(vm.shareAudioChoose(false)) }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+                top.yukonga.miuix.kmp.basic.TextButton(tr("取消"), onClick = { vm.shareAudioChoose(null) }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+            }
+        }
         if (st.baseMissDialog && !st.importing) {
             WindowDialog(show = true, title = tr("还缺基础模型"), onDismissRequest = { vm.dismissBaseDialog() }) {
                 Text(tr("自己导入的音色也要用到基础模型（HuBERT 和 RMVPE），这台手机上还没有。\n\n请先到「设置 → 模型仓库」添加官方模型仓库，然后在 AI 变声页下载任意一个音色，基础模型会一起下好。之后你导入的音色就能用了。"), fontSize = 14.sp)
@@ -1029,6 +1044,14 @@ private fun ImportRow(vm: MainViewModel, st: UiState) {
     }
 }
 
+/** round10：本地模型列表的操作图标（统一样式：Material Outlined，20dp 图标，44dp 可点区域，保留 contentDescription） */
+@Composable
+private fun VoiceActionIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, desc: String, tint: Color = MiuixTheme.colorScheme.onSurfaceVariantSummary, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = Modifier.size(44.dp), minHeight = 44.dp, minWidth = 44.dp) {
+        Icon(icon, contentDescription = desc, modifier = Modifier.size(20.dp), tint = tint)
+    }
+}
+
 @Composable
 private fun VoiceItem(vm: MainViewModel, st: UiState, v: String, handle: Modifier = Modifier) {
     var renaming by remember { mutableStateOf(false) }
@@ -1059,9 +1082,10 @@ private fun VoiceItem(vm: MainViewModel, st: UiState, v: String, handle: Modifie
             }
             Text(if (pinned) tr("取消置顶") else tr("置顶"), Modifier.clip(RoundedCornerShape(8.dp)).clickable { vm.togglePinVoice(v) }
                 .padding(horizontal = 6.dp, vertical = 6.dp), fontSize = 13.sp, color = primary)
-            IconButton(onClick = { renaming = true }) { Icon(MiuixIcons.Edit, tr("编辑")) }
-            IconButton(onClick = { exporting = true }) { Icon(MiuixIcons.Share, tr("导出")) }
-            IconButton(onClick = { deleting = true }) { Icon(MiuixIcons.Delete, tr("删除")) }
+            // round10：编辑 / 分享 / 删除统一用 Material Icons Outlined，图标 20dp、可点区域 44dp，同一行垂直居中、等间距靠右；删除用 error 色
+            VoiceActionIcon(Icons.Outlined.Edit, tr("编辑")) { renaming = true }
+            VoiceActionIcon(Icons.Outlined.Share, tr("分享")) { exporting = true }
+            VoiceActionIcon(Icons.Outlined.Delete, tr("删除"), tint = MiuixTheme.colorScheme.error) { deleting = true }
         }
     }
     if (exporting) VoiceExportDialog(vm, v) { exporting = false }
@@ -1960,7 +1984,7 @@ fun Fader(label: String, value: Float, text: String? = null, reset: Float? = nul
 private class AppInfo(val pkg: String, val label: String, val icon: ImageBitmap?, val installed: Long, val system: Boolean, val game: Boolean = false)
 
 @Composable
-private fun WhitelistPage(vm: MainViewModel, zyg: Boolean = false) {
+private fun WhitelistPage(vm: MainViewModel, zyg: Boolean = false, restart: List<String> = emptyList()) {
     val ctx = LocalContext.current
     val prefs = remember { Prefs.main(ctx) }
     var all by remember { mutableStateOf<List<AppInfo>?>(null) }
@@ -1973,6 +1997,7 @@ private fun WhitelistPage(vm: MainViewModel, zyg: Boolean = false) {
     // 方向：安装时间默认新→旧，名称默认 A→Z；再点一次当前项切换
     var desc by remember { mutableStateOf(prefs.getBoolean("wlDesc2", sort == 1)) }
     LaunchedEffect(Unit) {
+        if (zyg) vm.checkZygRestart()
         all = withContext(Dispatchers.IO) {
             val pm = ctx.packageManager
             val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -2033,6 +2058,14 @@ private fun WhitelistPage(vm: MainViewModel, zyg: Boolean = false) {
             val fmt = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA) }
             if (zyg) Text(tr("进程内供音只在勾选的应用里加载（默认不选任何应用）。已在运行的应用需重启后生效；游戏的反作弊可能检测到进程内加载的代码。"),
                 fontSize = 12.sp, color = Summary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            // round10：勾选 / 保存后检测正在运行、加入白名单前就已启动的目标 → 提示需重启，并提供一键重启（root am force-stop）
+            if (zyg && restart.isNotEmpty()) {
+                val names = restart.joinToString("、") { p -> src.firstOrNull { it.pkg == p }?.label ?: p }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr("需重启这些应用才能生效：{0}", names), fontSize = 12.sp, color = MiuixTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+                    TextButton(tr("一键重启"), onClick = { vm.restartZygTargets() }, modifier = Modifier.padding(start = 8.dp))
+                }
+            }
             Text(tr("{0} 个应用", list.size) + if (sel.isNotEmpty()) tr(" · 已选 {0} 个置顶", sel.size) else "", fontSize = 12.sp, color = Summary,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
             LazyColumn(Modifier.weight(1f)) {
@@ -2177,7 +2210,9 @@ private fun PermModeCard(vm: MainViewModel, st: UiState, open: (String) -> Unit)
                 },
                 enabled = !st.liveOn, onSelectedIndexChange = { vm.setZygMode(it == 1) })
             if (st.zygMode) ArrowPreference(title = tr("进程内供音目标应用"),
-                summary = if (st.liveOn) tr("变声中不可修改，先关闭变声") else if (st.zygTargets.isEmpty()) tr("未选择（默认空）") else tr("已选 {0} 个应用；已在运行的应用需重启才生效", st.zygTargets.size),
+                summary = if (st.liveOn) tr("变声中不可修改，先关闭变声") else if (st.zygTargets.isEmpty()) tr("未选择（默认空）")
+                    else if (st.zygRestart.isNotEmpty()) tr("已选 {0} 个应用；{1} 个正在运行，需重启才生效（点进去可一键重启）", st.zygTargets.size, st.zygRestart.size)
+                    else tr("已选 {0} 个应用；已在运行的应用需重启才生效", st.zygTargets.size),
                 enabled = !st.liveOn, onClick = { if (st.liveOn) vm.toast(tr("请先关闭变声，再修改目标应用")) else open("zygtargets") })
         }
     }

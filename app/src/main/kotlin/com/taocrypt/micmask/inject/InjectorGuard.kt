@@ -127,4 +127,36 @@ object InjectorGuard {
         val f = File("/sys/fs/cgroup/uid_$uid/pid_$pid/cgroup.freeze")
         if (!f.exists()) null else f.readText().trim() == "1"
     }.getOrNull()
+
+    /**
+     * round10 P0：多路径判断 App 是否被冻结，返回命中的依据（日志用），null = 没检测到 / 读不到。
+     * 只作诊断和「空闲时不退出」依据；注入中是否撤注入只看 App 进程 / 令牌是否还在（vivo OriginOS 等自有冻结机制常常读不到）。
+     *  1. cgroup v2：/sys/fs/cgroup/uid_x/pid_y/cgroup.freeze = 1，或按 /proc/pid/cgroup 的 0:: 路径找 cgroup.freeze / cgroup.events 的 frozen 1；
+     *  2. cgroup v1 freezer：/proc/pid/cgroup 里 freezer 路径含 frozen，或 freezer.state = FROZEN；
+     *  3. 主线程 /proc/pid/wchan 为 do_freezer_trap / __refrigerator / freezer 相关（推断，OEM 冻结也常落在这里）。
+     */
+    fun appFrozenWhy(pid: Int, uid: Int): String? {
+        if (appFrozen(pid, uid) == true) return "cgroup.freeze=1"
+        runCatching {
+            for (line in File("/proc/$pid/cgroup").readLines()) {
+                val parts = line.split(":", limit = 3)
+                if (parts.size < 3) continue
+                val ctl = parts[1]; val path = parts[2]
+                if (ctl.isEmpty()) {
+                    val d = File("/sys/fs/cgroup$path")
+                    if (runCatching { File(d, "cgroup.freeze").readText().trim() == "1" }.getOrDefault(false)) return "cgroup v2 $path freeze=1"
+                    if (runCatching { File(d, "cgroup.events").readLines().any { it.trim() == "frozen 1" } }.getOrDefault(false)) return "cgroup v2 $path frozen"
+                } else if (ctl.split(",").contains("freezer")) {
+                    if (path.contains("frozen", ignoreCase = true)) return "freezer v1 $path"
+                    val st = runCatching { File("/sys/fs/cgroup/freezer$path/freezer.state").readText().trim() }.getOrNull()
+                    if (st == "FROZEN" || st == "FREEZING") return "freezer v1 $path $st"
+                }
+            }
+        }
+        runCatching {
+            val w = File("/proc/$pid/wchan").readText().trim()
+            if (w.contains("freezer", true) || w.contains("refrigerator", true) || w.contains("frozen", true)) return "wchan=$w"
+        }
+        return null
+    }
 }

@@ -225,10 +225,19 @@ class LiveRvc(private val open0: (String) -> Any?) {
     private fun effThreads() {
         effF = featThreads; effS = synThreads; serial = false
         val cores = Runtime.getRuntime().availableProcessors()
+        val n = CpuPin.bigCores().size
         if (featThreads != FEAT_THREADS || synThreads != SYN_THREADS) {
+            // round10 P1（7 Gen 3）：手动 / 旧版性能测试选出的线程在绑大核时超过「大核数 + 1」→ 两段并行互相抢核（4 大核上 4/4 实测比测速慢 1.7–2 倍）。
+            // 按比例降到合计「大核数 + 1」仍并行，并提示（UI 可重新跑性能测试）
+            if (pinBig && n >= 2 && featThreads + synThreads > n + 1) {
+                val tot = n + 1
+                val f = (tot * featThreads.toFloat() / (featThreads + synThreads)).let { Math.round(it) }.coerceIn(1, tot - 1)
+                effF = f; effS = tot - f
+                L.w("线程：手动设置 $featThreads/$synThreads 超过大核数 $n（两段并行合计 ${featThreads + synThreads} 线程会抢核），降为 $effF/$effS 并行；建议重新跑性能测试或在高级参数里改小")
+                return
+            }
             L.i("线程：手动设置 $featThreads/$synThreads，照用（不自适应）"); return
         }
-        val n = CpuPin.bigCores().size
         if (pinBig) {
             if (n < 2 || featThreads + synThreads <= n + 1) { L.i("线程：默认 $featThreads/$synThreads 并行（绑大核，大核 ${if (n < 2) "不可区分" else "$n 个"}，核心 $cores）"); return }
             effF = n; effS = n; serial = true

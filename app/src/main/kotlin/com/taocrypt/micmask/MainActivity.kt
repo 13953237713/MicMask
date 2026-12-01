@@ -69,7 +69,7 @@ class MainActivity : ComponentActivity() {
             else -> emptyList()
         }
         if (uris.isNotEmpty()) {
-            // 第 6 轮：分享 / 打开方式选的是「导入到 MicMask 音效包」（activity-alias .SfxImport）→ 导入音效包，不进文件变声
+            // 第 6 轮：分享 / 打开方式选的是「导入到 MicMask 音效包」（activity-alias .SfxImport）→ 导入音效包。round10 已删除该别名（只剩「导入到 MicMask」），这里只为兼容旧快捷方式
             val toSfx = i?.component?.className?.endsWith(".SfxImport") == true
             L.i("收到分享/打开 ${uris.size} 个文件 type=${i?.type}${if (toSfx) "（导入音效包）" else ""}")
             SharedIn.toSfx = toSfx; SharedIn.uris.value = uris; i?.action = null

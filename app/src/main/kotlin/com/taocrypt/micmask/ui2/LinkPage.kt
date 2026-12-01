@@ -40,7 +40,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -112,7 +111,7 @@ internal fun LazyListScope.linkPage(vm: MainViewModel, st: UiState) {
 
 // ------------------------------------------------------------------ 模式（round7）
 
-private class ModeItem(val title: String, val desc: String)
+private class ModeItem(val mode: Int, val title: String, val desc: String)
 
 @Composable
 private fun LinkModeCard() {
@@ -121,15 +120,17 @@ private fun LinkModeCard() {
     val primary = MiuixTheme.colorScheme.primary
     val summary = MiuixTheme.colorScheme.onSurfaceVariantSummary
     val items = listOf(
-        ModeItem(tr("发送变声"), tr("把本机的声音（变声中是变声后的）发到电脑或另一台手机")),
-        ModeItem(tr("接收注入"), tr("收到的声音替代麦克风，送进本机的目标应用")),
-        ModeItem(tr("请对方代为变声"), tr("本机太卡时：原声发给另一台手机，它变声后传回，本机注入目标应用")),
-        ModeItem(tr("为对方变声"), tr("本机当推理节点：用当前音色替连过来的手机变声并传回")),
+        // round10：显示顺序 发送变声 → 接收注入 → 为对方变声 → 请对方代为变声（模式编号不变）
+        ModeItem(LinkHub.MODE_SEND, tr("发送变声"), tr("把本机的声音（变声中是变声后的）发到电脑或另一台手机")),
+        ModeItem(LinkHub.MODE_RECV, tr("接收注入"), tr("收到的声音替代麦克风，送进本机的目标应用")),
+        ModeItem(LinkHub.MODE_VC_NODE, tr("为对方变声"), tr("本机当推理节点：用当前音色替连过来的手机变声并传回")),
+        ModeItem(LinkHub.MODE_VC_REQ, tr("请对方代为变声"), tr("本机太卡时：原声发给另一台手机，它变声后传回，本机注入目标应用")),
     )
     Card(Modifier.fillMaxWidth().padding(LinkPad)) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            items.forEachIndexed { i, it ->
-                val enabled = mm || i < 2
+            items.forEach { it ->
+                val i = it.mode
+                val enabled = mm || i == LinkHub.MODE_SEND || i == LinkHub.MODE_RECV
                 val on = ls.mode == i
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(if (on) primary.copy(alpha = 0.10f) else Color.Transparent)
                     .clickable(enabled = enabled && !on) { LinkHub.setMode(i) }.padding(horizontal = 8.dp, vertical = 10.dp),
@@ -335,7 +336,7 @@ private fun LinkSendCard(st: UiState) {
             if (mm && tsu.phase == LinkTailscale.RUNNING) {
                 SectionLabel(tr("Tailscale 里的设备"))
                 val peers = tsu.peers.filter { it.ips.isNotEmpty() }
-                if (peers.isEmpty()) Text(tr("tailnet 里还没有别的设备：在另一台设备的 MicMask 里也打开「远程连接（Tailscale）」并登录同一个账号"), fontSize = 14.sp, color = summary)
+                if (peers.isEmpty()) Text(tr("tailnet 里还没有别的设备：在另一台设备的 MicMask 里也打开「远程连接」并登录同一个账号"), fontSize = 14.sp, color = summary)
                 peers.forEach { pe ->
                     val ip = pe.ips.firstOrNull { !it.contains(':') } ?: pe.ips.first()
                     val sv = ls.saved.firstOrNull { it.isTarget && it.host == ip && it.proto == LinkHub.PROTO_MM }
@@ -550,11 +551,12 @@ private fun LinkRecvCard(st: UiState) {
 @Composable
 private fun LinkTailscaleSection() {
     val ts by LinkTailscale.state.collectAsStateWithLifecycle()
-    var open by rememberSaveable { mutableStateOf(false) }
+    // round10：每次进入页面默认收起（不跨页面保留展开状态）
+    var open by remember { mutableStateOf(false) }
     val summary = MiuixTheme.colorScheme.onSurfaceVariantSummary
     Column {
         Row(Modifier.fillMaxWidth().clickable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
-            SmallTitle(tr("远程连接（Tailscale，实验）"), Modifier.weight(1f))
+            SmallTitle(tr("远程连接"), Modifier.weight(1f))
             if (!open) Text((if (!ts.enabled) tr("已关") else if (ts.phase == LinkTailscale.RUNNING) tr("在线") else tr("已开")) + "  ", fontSize = 13.sp, color = summary, maxLines = 1)
             Text(if (open) tr("收起 ▴") else tr("展开 ▾"), Modifier.padding(end = 28.dp), fontSize = 13.sp, color = summary)
         }
@@ -568,7 +570,8 @@ private fun LinkTailscaleSection() {
 @Composable
 private fun LinkAdvanced() {
     val ls by LinkHub.state.collectAsStateWithLifecycle()
-    var open by rememberSaveable { mutableStateOf(false) }
+    // round10：每次进入页面默认收起（不跨页面保留展开状态）
+    var open by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }
     var codec by remember { mutableStateOf(LinkHub.codecPref()) }
@@ -592,16 +595,6 @@ private fun LinkAdvanced() {
                 summary = if (busy) tr("收发进行中不能切换，先停止") else (if (codec == 0) tr("约 45 kbps，丢包时能补回") else tr("约 800 kbps，无压缩，丢包只能跳过")) + tr("。接收方的偏好优先：本机接收时对方按这里发，本机发送时跟随对方"),
                 enabled = !busy, onSelectedIndexChange = { codec = it; LinkHub.setCodecPref(it) })
             if (ls.proto == LinkHub.PROTO_MM) {
-                var warnPlain by remember { mutableStateOf(false) }
-                SwitchPreference(checked = ls.plainOn, onCheckedChange = { if (it) warnPlain = true else LinkHub.setPlain(false) }, title = tr("隧道内不加密"),
-                    summary = tr("只对经 Tailscale / WireGuard / ZeroTier / EasyTier 等 VPN 隧道的连接生效（隧道本身已加密），省去音频加解密；局域网 / 公网直连始终加密。双方都打开才生效，下次连接起作用"))
-                if (warnPlain) WindowDialog(show = true, title = tr("隧道内不加密"), onDismissRequest = { warnPlain = false }) {
-                    Text(tr("打开后，经 VPN 隧道的连接里音频不再由 MicMask 加密，只靠隧道（如 Tailscale 的 WireGuard）保护；配对码认证和控制消息仍加密。\n\n局域网、热点、公网直连不经隧道，仍会加密——这一点无法关闭。确定打开？"), fontSize = 14.sp)
-                    Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TextButton(tr("取消"), onClick = { warnPlain = false }, modifier = Modifier.weight(1f))
-                        TextButton(tr("打开"), onClick = { warnPlain = false; LinkHub.setPlain(true) }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
-                    }
-                }
                 WindowDropdownPreference(items = listOf(tr("关"), tr("自动（远端回传优先，没有时听原声）"), tr("只听远端回传")), selectedIndex = ls.monMode, title = tr("传音耳返"),
                     summary = tr("远程时本机没有变声结果：代为变声时放对方传回的变声声音；普通发送时请对方回传它收到的声音（低码率）；都没有时可放本地原声（会标明是原声）。请戴耳机") +
                         if (ls.monSrc.isNotEmpty()) "\n" + tr("当前：{0}{1}", ls.monSrc, if (ls.monMs >= 0) tr(" · 延迟 {0} ms", ls.monMs) else "") else "",
@@ -630,6 +623,19 @@ private fun LinkAdvanced() {
                         .onFailure { com.taocrypt.micmask.L.w("打开悬浮窗授权页失败：${it.message}") }
                 } else { LinkHub.setOverlay(on); com.taocrypt.micmask.link.LinkOverlayService.sync(ctxA) }
             }, title = tr("性能悬浮窗"), summary = tr("屏幕顶部状态栏下方一个小胶囊：端到端延迟、抖动 / 缓冲、丢包、码率、对方推理耗时、CPU。单击切换完整 / 精简，长按后拖动"))
+            // round10：隧道内不加密排在最后（顺序：自动连接 → 本机名称 → 协议 → 编码偏好 → 传音耳返 → 性能悬浮窗 → 隧道内不加密）
+            if (ls.proto == LinkHub.PROTO_MM) {
+                var warnPlain by remember { mutableStateOf(false) }
+                SwitchPreference(checked = ls.plainOn, onCheckedChange = { if (it) warnPlain = true else LinkHub.setPlain(false) }, title = tr("隧道内不加密"),
+                    summary = tr("只对经 Tailscale / WireGuard / ZeroTier / EasyTier 等 VPN 隧道的连接生效（隧道本身已加密），省去音频加解密；局域网 / 公网直连始终加密。双方都打开才生效，下次连接起作用"))
+                if (warnPlain) WindowDialog(show = true, title = tr("隧道内不加密"), onDismissRequest = { warnPlain = false }) {
+                    Text(tr("打开后，经 VPN 隧道的连接里音频不再由 MicMask 加密，只靠隧道（如 Tailscale 的 WireGuard）保护；配对码认证和控制消息仍加密。\n\n局域网、热点、公网直连不经隧道，仍会加密——这一点无法关闭。确定打开？"), fontSize = 14.sp)
+                    Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TextButton(tr("取消"), onClick = { warnPlain = false }, modifier = Modifier.weight(1f))
+                        TextButton(tr("打开"), onClick = { warnPlain = false; LinkHub.setPlain(true) }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+                    }
+                }
+            }
             ArrowPreference(title = tr("使用说明"), summary = tr("电脑端、USB、跨网络（EasyTier / Tailscale）"), onClick = { help = true })
         }
     }
@@ -641,16 +647,17 @@ private fun LinkAdvanced() {
             Text(modifier = Modifier.fillMaxWidth().heightIn(max = maxH).verticalScroll(rememberScrollState()), text = (if (ls.proto == LinkHub.PROTO_MM) listOf(
                 tr("· 加密：配对码换算出密钥（SPAKE2 + AES-GCM），不知道配对码的人连不上、也听不到。"),
                 tr("· 电脑：装 MicMask 电脑版并打开「接收」，这里点它、输入电脑上的配对码。USB 连接时在电脑上执行 adb reverse tcp:47310 tcp:47310，再手填 127.0.0.1。"),
-                tr("· 手机之间：一台打开「接收」（注入需要 Shizuku / ROOT / 系统权限），另一台点它发送；建议同一个 5 GHz Wi-Fi 或一台开热点。"),
+                tr("· 手机之间：一台选「接收注入」模式（注入需要 Shizuku / ROOT / 系统权限），另一台选「发送变声」后点它；建议同一个 5 GHz Wi-Fi 或一台开热点。"),
                 tr("· 跨网络：两台设备用 EasyTier、Tailscale、ZeroTier 组网后，手填对方「本机地址」里标着 VPN 的那个 IP（局域网搜索跨不了网段）。连接超时多半是电脑防火墙没放行 TCP/UDP 47310，Windows 常把虚拟网卡当成「公用网络」。"),
                 tr("· 自动连接：连上过的设备会被记住（按设备 ID，换了 IP 也认得），打开 App 时自动连上，断线后自动重连。"),
+                tr("· 远程连接：在传音页最下方（默认收起）。两台设备不在同一网络时，打开后下载插件并登录同一个 Tailscale 账号，再从列表里选对方。"),
                 tr("· 扫码：接收端打开「接收」后页面上有二维码，发送端点「扫码」即可连上，不用手填地址和配对码。"),
-                tr("· 同时收发：可以同时开「发送」和「接收」。接收注入时，发送取的是真麦（不会把收到的声音发回去）；普通模式外放时对方会听到回声，请戴耳机；变声运行时接收的声音改为外放。"),
+                tr("· 模式：页面顶部四选一——发送变声、接收注入、为对方变声（本机当推理节点）、请对方代为变声（本机太卡时把原声发给另一台手机，它变声后传回，本机注入目标应用）。后两种只在 MicMask 自有协议下可用。选发送会停掉接收，选接收会停掉发送；变声运行时接收的声音改为外放。"),
                 tr("· 跨网络很卡：UDP 不通时声音走 TCP，延迟和断流都会多一些，接收缓冲会自动加大；Windows 防火墙放行 UDP 47310 后通常能切到 UDP。"),
             ) else listOf(
                 tr("· 不加密：只在自己的 Wi-Fi 或手机热点里使用，公共网络下别人可能截获声音。"),
                 tr("· 电脑端：装 MicYou 电脑端并打开，选它或填电脑 IP 即可；USB 连接时在电脑上执行 adb reverse tcp:8554 tcp:8554，再填 127.0.0.1。"),
-                tr("· 手机之间：一台打开「接收」（需要 Shizuku/ROOT/系统权限才能注入），另一台选它发送；建议连同一个 5 GHz Wi-Fi 或一台开热点。"),
+                tr("· 手机之间：一台选「接收注入」模式（需要 Shizuku/ROOT/系统权限才能注入），另一台选「发送变声」后选它；建议连同一个 5 GHz Wi-Fi 或一台开热点。"),
                 tr("· 暂不支持电脑 → 手机（MicYou 电脑端只收不发），后续版本提供。接收只支持 PCM，MicYou 安卓端（Opus）暂不能当发送端。"),
             )).joinToString("\n\n"), fontSize = 14.sp, lineHeight = 21.sp)
             TextButton(tr("知道了"), onClick = { help = false }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())

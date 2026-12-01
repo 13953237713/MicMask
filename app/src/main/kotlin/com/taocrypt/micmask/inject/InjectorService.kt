@@ -137,9 +137,14 @@ class InjectorService : Binder {
          * 旧服务不认识这个事务码，应答为空，App 读到 magic 不对即按旧版处理。
          */
         const val TX_GUARD = 29
+        /** round10：状态行提示「这些目标没接入进程内供音」的前缀（App 侧 MicInjector 按前缀翻译） */
+        const val ZYG_HINT_PREFIX = "供音未接入："
         const val GUARD_MAGIC = 0x47524431
-        /** 注入中（已注册注入）连续这么久没有任何来自 App 的事务 → 视为 App 已不再管理本进程，撤掉注入还原真麦 */
+        /** 注入中（已注册注入）连续这么久没有任何来自 App 的事务 → 开始判断（round10 起：App 进程仍在 / 令牌未断时只记日志不撤，见 guardLoop） */
         const val GUARD_BEAT_ARMED_MS = 20_000L
+        /** round10 P0：注入中 App 进程还在但这么久没有事务、且 [GUARD_STUCK_NOREC_MS] 内没有目标录音 → 视为 App 卡死，撤注入（冻结确认时不撤） */
+        const val GUARD_BEAT_STUCK_MS = 30 * 60_000L
+        const val GUARD_STUCK_NOREC_MS = 10 * 60_000L
         /** 空闲时这么久没有 App 事务、App 进程又没被冻结 → 视为孤儿进程，退出（App 连着时每秒拉日志，不会触发） */
         const val GUARD_BEAT_IDLE_MS = 180_000L
         /** 实时变声写注入轨道单次最多等这么久（alpha.4 小米实测正常阻塞写 p50≈45ms、偶发 ≤ 340ms） */
@@ -897,6 +902,20 @@ class InjectorService : Binder {
         runCatching { java.io.File(MODEL_DIR, "voip_share.txt").writeText("${Build.MANUFACTURER}/${Build.MODEL} sdk=${Build.VERSION.SDK_INT} $why\n") }
         slog('I', "换源：记住本机「两路通话录音（源 7）共用输入、会一起被路由进注入通道」（$why），以后目标用源 7 开麦时本机提前换掉源 7（改用录音源 ${avoidSrc()}）")
     }
+    /**
+     * round10 P1（一加 Ace6T）：本机源 7 与目标的源 7 同时录音时，本机被系统静音（目标抢占）。本次变声实测到 → [avoidVoip]；
+     * 落盘 voip_silence.txt 后，以后外放通话退回 / 方案无法判定退回时，目标也在用源 7 就不再回到源 7。
+     */
+    @Volatile private var voipSilenceLearned: Boolean? = null
+    private fun voipSilenceKnown(): Boolean = voipSilenceLearned ?: runCatching { java.io.File(MODEL_DIR, "voip_silence.txt").exists() }.getOrDefault(false).also { voipSilenceLearned = it }
+    private fun learnVoipSilence(why: String) {
+        if (voipSilenceKnown()) return
+        voipSilenceLearned = true
+        runCatching { java.io.File(MODEL_DIR, "voip_silence.txt").writeText("${Build.MANUFACTURER}/${Build.MODEL} sdk=${Build.VERSION.SDK_INT} $why\n") }
+        slog('I', "换源：记住本机「本机源 7 会被目标的源 7 抢占静音」（$why），以后目标用源 7 时本机不再退回源 7（改用录音源 ${avoidSrc()}）")
+    }
+    /** round10：已确认本机源 7 与目标源 7 冲突（共用输入串道 / 被抢占静音），本次实测或落盘记录 */
+    private fun voip7Conflict(): Boolean = avoidVoip || voipShareKnown() || voipSilenceKnown()
     /** 软件自动增益（换到低增益录音源时用） */
     private val agc = SoftAgc()
 
@@ -1273,6 +1292,10 @@ class InjectorService : Binder {
     private fun guardLoop(pkg: String) {
         var frozenLogged = false
         var beatWarned = false
+        var aliveLogged = false
+        var maxIdle = 0L
+        var lastTgtRecMs = android.os.SystemClock.elapsedRealtime()
+        var lastRecPollMs = 0L
         while (!guardExiting.get()) {
             try { Thread.sleep(500) } catch (_: InterruptedException) { return }
             try {
@@ -1280,20 +1303,50 @@ class InjectorService : Binder {
                 val pid = guardAppPid
                 if (pid < 0) continue   // App 还没登记（旧 App / 刚连上）：只响应停止请求
                 if (pid > 0 && !InjectorGuard.appAlive(pid, pkg)) { guardExit("App 进程已不在（pid=$pid，可能被一键清理 / 强行停止 / 崩溃）"); return }
-                val idle = android.os.SystemClock.elapsedRealtime() - lastBeatMs
+                val now = android.os.SystemClock.elapsedRealtime()
+                val idle = now - lastBeatMs
                 val armed = running || policy != null || shmActive
-                if (idle < GUARD_BEAT_ARMED_MS) { beatWarned = false; frozenLogged = false; continue }
-                val frozen = if (pid > 0) InjectorGuard.appFrozen(pid, guardAppUid) else null
-                if (frozen == true) {
-                    if (!frozenLogged) { frozenLogged = true; slog('I', "看门狗：App 已 ${idle / 1000}s 没有事务，但它被系统冻结（缓存应用），先不处理") }
+                if (idle < GUARD_BEAT_ARMED_MS) {
+                    // round10 P0：App 恢复事务（多为解冻 / 回前台）→ 记一行，便于对照「后台冻结多久」
+                    if (aliveLogged || frozenLogged) slog('I', "看门狗：App 恢复事务（此前约 ${maxIdle / 1000}s 无事务），注入一直保持")
+                    beatWarned = false; frozenLogged = false; aliveLogged = false; maxIdle = 0L; lastTgtRecMs = now; continue
+                }
+                maxIdle = idle
+                val frozenWhy = if (pid > 0) InjectorGuard.appFrozenWhy(pid, guardAppUid) else null
+                val frozen = frozenWhy != null
+                if (frozen && !armed) {
+                    if (!frozenLogged) { frozenLogged = true; slog('I', "看门狗：App 已 ${idle / 1000}s 没有事务，但它被系统冻结（$frozenWhy），先不处理") }
                     continue
                 }
-                if (armed && !beatWarned) {
-                    beatWarned = true
-                    slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有任何事务（App 不再管理本进程？），撤掉注入、还原真麦")
-                    InjectorGuard.record("心跳超时 ${idle / 1000}s（App pid=$pid 仍在），已撤掉注入")
-                    guardCleanup("App 心跳超时")
-                } else if (!armed && idle >= GUARD_BEAT_IDLE_MS) {
+                if (armed) {
+                    // round10 P0（alpha.19 回归修复）：vivo / 小米等把切到后台的 App 整个冻结（检测不一定读得到），心跳停了但进程还在。
+                    // 只要 App 进程还在（/proc 可见且进程名对）或令牌 binder 没死，就只记日志、注入继续；App 真没了由 appAlive / 令牌死亡 / 停止请求处理。
+                    val tokAlive = guardToken?.isBinderAlive == true
+                    val appStillThere = pid > 0 || tokAlive
+                    if (appStillThere) {
+                        if (!aliveLogged) {
+                            aliveLogged = true
+                            slog('I', "看门狗：注入中 App 已 ${idle / 1000}s 没有事务，但 App 进程仍在（" +
+                                (if (pid > 0) "pid=$pid" else "/proc 不可见，令牌未断") + "；冻结检测：" + (frozenWhy ?: "未检测到，推断被系统后台冻结") + "），注入继续")
+                        }
+                        if (now - lastRecPollMs >= 5000) { lastRecPollMs = now; if (runCatching { recCount() }.getOrDefault(0) > 0) lastTgtRecMs = now }
+                        // 兜底：App 活着却长时间不管（真正卡死）——无事务 ≥ 30 min 且最近 10 min 没有目标在录音，且没确认被冻结
+                        if (!frozen && !beatWarned && idle >= GUARD_BEAT_STUCK_MS && now - lastTgtRecMs >= GUARD_STUCK_NOREC_MS) {
+                            beatWarned = true
+                            slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有任何事务且 ${(now - lastTgtRecMs) / 1000}s 没有目标录音（App 可能卡死），撤掉注入、还原真麦")
+                            InjectorGuard.record("App ${idle / 1000}s 无事务且长时间无目标录音（pid=$pid），已撤掉注入")
+                            guardCleanup("App 长时间无响应")
+                        }
+                        continue
+                    }
+                    if (!beatWarned) {
+                        // 看不到 App 进程、也没有可用令牌：无法确认 App 还在，按旧逻辑撤
+                        beatWarned = true
+                        slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有任何事务，且看不到 App 进程 / 没有令牌，撤掉注入、还原真麦")
+                        InjectorGuard.record("心跳超时 ${idle / 1000}s（App 进程不可见、无令牌），已撤掉注入")
+                        guardCleanup("App 心跳超时")
+                    }
+                } else if (idle >= GUARD_BEAT_IDLE_MS) {
                     guardExit("空闲且 App ${idle / 1000}s 没有任何事务（孤儿注入进程）"); return
                 }
             } catch (t: Throwable) { slog('W', "看门狗异常：${describe(t)}") }
@@ -2047,7 +2100,7 @@ class InjectorService : Binder {
                 if (avoidVoip && liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
                     // round8 P1-a：vivo 不再固定换成 src 1（和录音机 / 抖音常用的 src 1 共用输入会再串道），优先 9 再 6
                     val a = avoidSrc()
-                    slog('I', "换源[避开通话源]：本次本机源 7 会串进注入通道，改用录音源 $a（${if (a == 1) "原始麦克风" else if (a == 9) "未处理录音" else "语音识别源"}，指定机身麦）")
+                    slog('I', "换源[避开通话源]：本次已确认本机源 7 与目标冲突（串进注入通道 / 被抢占静音），改用录音源 $a（${if (a == 1) "原始麦克风" else if (a == 9) "未处理录音" else "语音识别源"}，指定机身麦）")
                     liveSource = a
                     if (a != 1 && !agc.enabled) agcFor(a, lvlHist.maxOrNull()?.takeIf { it > -60f } ?: -32f)
                 }
@@ -2110,13 +2163,18 @@ class InjectorService : Binder {
                 m == android.media.AudioManager.MODE_IN_COMMUNICATION && !headsetOut()
             }.getOrDefault(false)
             var preOn = false; var preRevoked = false; var riskSec = 0; var safeSec = 0
+            /** round10：外放通话退回时为避开源 7 改用了别的源 → 记下用户原录音源，改回无障碍时仍以它为「原录音源」 */
+            var preOrigSrc = -1
+            /** round10：最近一次看到目标在录音的时刻（改回无障碍录音的防抖用） */
+            var tgtRecLastNs = 0L
             // round7 N4：开局无障碍录音（源 6）的电平检查。小米等机型源 6 增益很低（块电平 p90 只有 -43~-46 dB，源 7 是 -19~-22），
             // 说话大多低于 AI 静音门限（-60 dB）被当静音跳过。开局后有声的前 5 s 里峰值低于 -40 dB → 开自动增益（自适应，上限 +30 dB，带噪声门）
             var preChkSec = -1; var prePeak = -200f; var preAgc = false
             /** 开局（或通话结束后）改无障碍录音 + 源 6，不重建录音（调用方负责） */
             fun preEnable(why: String): Boolean {
                 if (!a11yBoost(true)) return false
-                a11yPrevSrc = liveSource
+                a11yPrevSrc = if (preOrigSrc >= 0) preOrigSrc else liveSource
+                preOrigSrc = -1
                 slog('I', "$why：录音源 $liveSource → 6（无障碍录音）")
                 liveSource = 6; a11yChkSec = -1; preOn = true; preRevoked = false
                 preChkSec = 0; prePeak = -200f
@@ -2346,12 +2404,13 @@ class InjectorService : Binder {
                 micHint = tsHints[idx]
                 return if (rebuildRec("目标被静音换方案", count = false)) 1 else -1
             }
-            /** round9 D1（vivo）：目标停录、方案无法判定 → 退回原录音源（原为源 7 则 avoidSrc()），撤掉无障碍登记。1 = 已重建，0 = 不用换，-1 = 重建失败 */
+            /** round9 D1（vivo）：目标停录、方案无法判定 → 退回原录音源（round10：原为源 7 且已确认冲突才 avoidSrc()），撤掉无障碍登记。1 = 已重建，0 = 不用换，-1 = 重建失败 */
             fun tsRevert(what: String): Int {
                 tsKeep(false); if (a11yOn) a11yBoost(false)
                 val orig = if (tsOrig >= 0) tsOrig else if (legacyPrev >= 0) legacyPrev else if (a11yPrevSrc >= 0) a11yPrevSrc else liveSource
-                val back = if (orig == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION) avoidSrc() else orig
-                slog('I', "换源：目标应用已停止录音，$what 无法判定，退回原录音源：$liveSource → $back（原录音源 $orig${if (back != orig) "，源 7 改用避开源 7 的源" else ""}），撤掉无障碍登记；${swCtx(rec)}")
+                // round10（用户同意的源 7 规则）：无法判定时不再一律避开源 7，只有已确认本机源 7 与目标冲突（共用输入 / 被抢占静音）才避开，保住微信 / QQ 通话的系统回声消除
+                val back = if (orig == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION && voip7Conflict()) avoidSrc() else orig
+                slog('I', "换源：目标应用已停止录音，$what 无法判定，退回原录音源：$liveSource → $back（原录音源 $orig${if (back != orig) "，已确认源 7 与目标冲突，改用避开源 7 的源" else if (orig == 7) "，未确认源 7 与目标冲突，保留源 7" else ""}），撤掉无障碍登记；${swCtx(rec)}")
                 tsPlan = -1; a11yPrevSrc = -1; legacyPrev = -1; tsOrig = -1
                 if (micHint.startsWith("目标被系统静音，已切换方案")) micHint = ""
                 if (back == 9 || back == 6) { if (back != liveSource || !agc.enabled) agcFor(back, tsRef) } else agc.stop()
@@ -2651,16 +2710,28 @@ class InjectorService : Binder {
                     if (rec != null && !carrier) {
                         if (preOk && (preOn || preRevoked)) {
                             val risk = echoRisk()
+                            if (tgtRecNow > 0) tgtRecLastNs = System.nanoTime()
                             if (risk) { riskSec++; safeSec = 0 } else { safeSec++; riskSec = 0 }
                             if (preOn && a11yOn && riskSec >= 2 && a11yPrevSrc >= 0) {
-                                slog('W', "外放通话开始，退回录音源 $a11yPrevSrc（回声消除），被静音时再改无障碍录音")
+                                // round10 P1（一加 Ace6T）：目标也在用源 7、且已确认本机源 7 会和它冲突（被抢占静音 / 共用输入）→ 不退回源 7，改用 avoidSrc()；
+                                // 未确认时照旧退回源 7（保住微信 / QQ 通话的系统回声消除），被抢占后由下面的抢占分支学习
+                                val tg7 = android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION in targetSources()
+                                var back = a11yPrevSrc
+                                if (back == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION && tg7 && voip7Conflict()) {
+                                    back = avoidSrc(); preOrigSrc = a11yPrevSrc
+                                    slog('W', "外放通话开始，目标也在用录音源 7，本机已确认源 7 会被抢占 / 共用输入（本次=${avoidVoip} 串道记录=${voipShareKnown()} 静音记录=${voipSilenceKnown()}），不退回源 7，改用录音源 $back；${recDetail()}")
+                                } else slog('W', "外放通话开始，退回录音源 $back（${if (back == 7) "回声消除" else "原录音源"}），被静音时再改无障碍录音（目标源 7=$tg7）")
                                 a11yThread?.interrupt(); a11yThread = null; a11yBoost(false)
-                                liveSource = a11yPrevSrc; preOn = false; preRevoked = true; a11yFailed = false; a11yChkSec = -1; riskSec = 0
+                                liveSource = back; preOn = false; preRevoked = true; a11yFailed = false; a11yChkSec = -1; riskSec = 0
                                 if (preAgc) { agc.stop(); preAgc = false; preChkSec = -1; if (micHint.startsWith("无障碍录音输入偏低")) micHint = "" }
                                 if (!rebuildRec("外放通话退回回声消除")) return
                                 continue
                             }
-                            if (preRevoked && !a11yOn && safeSec >= 3) {
+                            // round10 P1：防抖——30 s 内目标录过音（游戏按键说话 / 自由麦间歇）时，通话结束要连续 15 s 才改回无障碍录音，免得每次开麦都重建 2 次
+                            val recentTgt = tgtRecLastNs != 0L && System.nanoTime() - tgtRecLastNs < 30_000_000_000L
+                            val safeNeed = if (recentTgt) 15 else 3
+                            if (preRevoked && !a11yOn && safeSec == 3 && recentTgt) slog('I', "通话已结束但 30 s 内目标录过音，改回无障碍录音前再等 ${safeNeed - 3}s（防抖）")
+                            if (preRevoked && !a11yOn && safeSec >= safeNeed) {
                                 safeSec = 0
                                 if (preEnable(if (headsetOut()) "已戴耳机" else "通话已结束")) { if (!rebuildRec("改回无障碍录音")) return; continue }
                                 else preRevoked = false
@@ -2880,7 +2951,14 @@ class InjectorService : Binder {
                                 silSec = 0
                                 a11yFloor = lvlHist.maxOrNull() ?: -60f
                                 if (a11yBoost(true)) {
-                                    a11yPrevSrc = liveSource
+                                    // round10 P1：本机源 7 被同样用源 7 的目标抢占 → 本次不再退回源 7，并落盘（voip_silence.txt）
+                                    if (liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION &&
+                                        android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION in targetSources()) {
+                                        avoidVoip = true
+                                        learnVoipSilence("实测 本机源 7 被目标源 7 抢占静音：${silWho()}")
+                                    }
+                                    a11yPrevSrc = if (preOrigSrc >= 0) preOrigSrc else liveSource
+                                    preOrigSrc = -1
                                     slog('W', "录音被其他应用抢占（${silWho()}），改无障碍录音：录音源 $liveSource → 6，改前输入 ${"%.0f".format(a11yFloor)}dB")
                                     liveSource = 6; a11yChkSec = 0; a11yPeak = -200f
                                     a11yThread = Thread({ try { while (true) { Thread.sleep(3000); a11yBoost(true, quiet = true) } } catch (_: InterruptedException) {} }, "a11y-keep").apply { isDaemon = true; start() }
@@ -3533,13 +3611,22 @@ class InjectorService : Binder {
         for ((pid, pkg) in shmSeen) if (pid !in now) slog('I', "供音：$pkg（pid $pid）已退出")
         shmSeen.clear(); for ((pid, c) in now) shmSeen[pid] = c.pkg
         val reading = cs.any { it.alive && it.lastReadAgoMs in 0..1500 }
-        if (targetRecs > 0 && !reading) {
+        // round10 P1：按 uid 找出「在录音但同 uid 没有任何进程在读共享音频」的目标（主进程在白名单生效前启动时就是这种），点名包名并上界面状态行
+        val servedUids = cs.filter { it.alive && it.lastReadAgoMs in 0..1500 }.map { it.uid }.toSet()
+        val unserved = if (targetRecs > 0) recordingTargets().filter { it.first !in servedUids } else emptyList()
+        if (targetRecs > 0 && (!reading || unserved.isNotEmpty())) {
             if (++shmIdleSec >= 5 && !shmIdleWarned) {
                 shmIdleWarned = true
-                slog('W', "供音：有应用在录音但没有读取共享音频 ${shmIdleSec}s${recDetail()}——它不在模块白名单里、白名单生效前就已启动（需重启该应用）、或 Zygisk 没生效；接入的进程：" +
+                val who = unserved.distinct().joinToString("、") { "${it.second.ifEmpty { "?" }}(uid ${it.first})" }.ifEmpty { "?" }
+                slog('W', "供音：$who 在录音但没有读取共享音频 ${shmIdleSec}s${recDetail()}——它不在模块白名单里、白名单生效前就已启动（需重启该应用：设置›进程内供音目标应用 可一键重启）、或 Zygisk 没生效；接入的进程：" +
                     cs.joinToString("；") { it.line() }.ifEmpty { "无" })
+                val pk = unserved.map { it.second }.filter { it.isNotEmpty() }.distinct()
+                if (pk.isNotEmpty()) micHint = ZYG_HINT_PREFIX + pk.joinToString("、")
             }
-        } else { shmIdleSec = 0; if (reading) shmIdleWarned = false }
+        } else {
+            shmIdleSec = 0
+            if (reading && unserved.isEmpty()) { shmIdleWarned = false; if (micHint.startsWith(ZYG_HINT_PREFIX)) micHint = "" }
+        }
         if (++shmTick >= 5) { shmTick = 0; cs.filter { it.alive }.forEach { slog('M', "供音 ${it.line()}") } }
     }.onFailure { slog('W', "供音状态读取失败：${it.message}") }
 

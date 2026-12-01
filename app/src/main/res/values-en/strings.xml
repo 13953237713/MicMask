@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="share_sfx_label">Import to MicMask sound packs</string>
+    <string name="share_label">Import to MicMask</string>
 </resources>

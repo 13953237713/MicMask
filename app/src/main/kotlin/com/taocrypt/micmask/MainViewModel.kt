@@ -209,6 +209,10 @@ data class UiState(
     val zygMode: Boolean = false,
     /** 进程内供音的目标应用白名单 */
     val zygTargets: Set<String> = emptySet(),
+    /** round10：分享进来的普通音频，等用户选「文件变声 / 加入音效包」 */
+    val shareAudioAsk: List<Uri> = emptyList(),
+    /** round10：白名单里正在运行、加入白名单前就已启动的应用（需重启才生效） */
+    val zygRestart: List<String> = emptyList(),
     /** 录播（外放模式）：转换中 / 进度 / 结果 */
     val clipBusy: Boolean = false,
     val clipStage: String = "",
@@ -282,6 +286,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val VOICE_MANIFEST = "micmask-voice.json"
         /** 文件变声最长时长（秒）：整段推理内存随时长涨，超了解码前就拦 */
         const val MAX_FILE_SEC = 600
+        /** round10 分享分流：模型文件（与原模型导入识别的一致）/ 普通音频 / 其它已知非音频后缀 */
+        val SHARE_MODEL_EXT = setOf("onnx", "zip", "index", "bin", "pth")
+        val SHARE_AUDIO_EXT = setOf("mp3", "wav", "m4a", "ogg", "oga", "opus", "flac", "aac", "amr", "wma", "3gp", "3ga", "mp4", "webm", "mka", "aif", "aiff", "caf", "slk", "silk")
+        val SHARE_KNOWN_OTHER = setOf("txt", "json", "pdf", "apk", "jpg", "jpeg", "png", "gif", "webp", "doc", "docx", "7z", "rar")
         /** 结果历史保留条数（App 内副本，LRU） */
         const val MAX_RESULTS = 30
         @Volatile var current: MainViewModel? = null
@@ -397,6 +405,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         com.taocrypt.micmask.inject.MicInjector.zygTargets = prefs.getStringSet("zyg_targets", emptySet())?.toSet() ?: emptySet()
         if (com.taocrypt.micmask.inject.MicInjector.zygMode && !zygAvail) L.w("进程内供音已开启但不可用：${com.taocrypt.micmask.inject.MicInjector.zygUnavailableWhy()}，变声时回退 AudioPolicy 注入")
         if (zygAvail) Thread { com.taocrypt.micmask.inject.MicInjector.pushZygTargets()?.let { L.w("进程内供音：同步白名单失败：$it") } }.start()
+        // round10：旧版选的白名单没有「加入时刻」→ 记为现在（之前就已在运行的目标会被提示重启一次）
+        run { val m = zygAddedAt(); val miss = com.taocrypt.micmask.inject.MicInjector.zygTargets - m.keys; if (miss.isNotEmpty()) { val now = System.currentTimeMillis(); miss.forEach { m[it] = now }; saveZygAddedAt(m) } }
         _state.value = _state.value.copy(zygAvail = zygAvail, zygMode = com.taocrypt.micmask.inject.MicInjector.zygMode, zygTargets = com.taocrypt.micmask.inject.MicInjector.zygTargets)
         com.taocrypt.micmask.inject.MicInjector.recCompat = prefs.getBoolean("rec_compat", false)
         com.taocrypt.micmask.inject.MicInjector.loadScope(prefs)
@@ -2048,9 +2058,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // 线程寻优：在已选声码器下试几组「特征/合成」线程，取两段较慢者最小、其次总和最小的一组
                 val cores = Runtime.getRuntime().availableProcessors()
                 fun ms(x: String, k: String) = Regex("$k (\\d+)ms").find(x)?.groupValues?.get(1)?.toIntOrNull()
-                var best = Triple(_state.value.aiFeatTh, _state.value.aiSynTh, (ms(r, "特征") ?: 9999) to (ms(r, "合成") ?: 9999))
-                for ((f, s) in listOf(2 to 3, 3 to 3, 3 to 4, 4 to 4, 2 to 4, 4 to 3)) {
-                    if (f + s > cores || (f == best.first && s == best.second)) continue
+                // round10 P1（7 Gen 3）：特征 / 合成是分开单测的，实际两段并行跑。绑大核时两段合计线程不超过大核数（4 大核上 4/4 = 8 线程互相抢核，实测慢 1.7–2 倍）；
+                // 不绑或大核不可区分时以核心数为上限。当前设置本身超限（旧版测出的手动 4/4）时不作为候选
+                val nBig = if (aiPin()) CpuPin.bigCores().size else 0
+                val thLim = if (nBig >= 2) nBig else cores
+                val curF = _state.value.aiFeatTh; val curS = _state.value.aiSynTh
+                val curDefault = curF == LiveRvc.FEAT_THREADS && curS == LiveRvc.SYN_THREADS   // 默认 3/4 由 LiveRvc.effThreads 自动串行 / 自适应，不算超限
+                val curOk = curDefault || curF + curS <= thLim
+                L.i("UI 性能测试：线程候选上限 两段合计 ≤ $thLim（${if (nBig >= 2) "绑大核，大核 $nBig 个" else "核心 $cores"}）；当前 $curF/$curS${if (curOk) "" else " 超限，不保留"}")
+                var best = Triple(curF, curS, if (curOk) (ms(r, "特征") ?: 9999) to (ms(r, "合成") ?: 9999) else 99999 to 99999)
+                for ((f, s) in listOf(1 to 2, 2 to 2, 1 to 3, 2 to 3, 3 to 3, 3 to 4, 4 to 4, 2 to 4, 4 to 3)) {
+                    if (f + s > thLim || (f == best.first && s == best.second)) continue
                     _state.value = _state.value.copy(liveMsg = tr("性能测试：试线程 {0}/{1}…", f, s))
                     inj.tuneFeat = f; inj.tuneSyn = s
                     val x = runCatching { inj.liveBench(ctx, ModelStore.liveNames(ctx)) }.getOrDefault("失败").substringBefore('§')
@@ -2397,8 +2415,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (on && !inj.zygAvailable()) { toast(inj.zygUnavailableWhy()); return }
         inj.zygMode = on
         prefs.edit().putBoolean("zyg_mode", on).apply()
-        _state.value = _state.value.copy(zygMode = on)
+        _state.value = _state.value.copy(zygMode = on, zygRestart = if (on) _state.value.zygRestart else emptyList())
         L.i("UI 进程内供音 → ${if (on) "开" else "关"}（目标 ${inj.zygTargets.size} 个）")
+        if (on) checkZygRestart()
     }
 
     fun zygTargets(): Set<String> = com.taocrypt.micmask.inject.MicInjector.zygTargets
@@ -2406,12 +2425,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 进程内供音的目标应用（白名单）：存 prefs 并立刻写到 /dev/micmask/targets.txt（已在运行的目标应用要重启才加载） */
     fun setZygTargets(pkgs: Set<String>) {
         val inj = com.taocrypt.micmask.inject.MicInjector
+        // round10：记下每个应用加入白名单的时刻，用来判断「正在运行的主进程是不是加入之前启动的」（Zygisk 只在 fork 时读白名单）
+        val m = zygAddedAt(); val now = System.currentTimeMillis()
+        (pkgs - m.keys).forEach { m[it] = now }; m.keys.retainAll(pkgs); saveZygAddedAt(m)
         inj.zygTargets = pkgs.toSet()
         prefs.edit().putStringSet("zyg_targets", pkgs.toSet()).apply()
-        _state.value = _state.value.copy(zygTargets = pkgs.toSet())
+        _state.value = _state.value.copy(zygTargets = pkgs.toSet(), zygRestart = _state.value.zygRestart.filter { it in pkgs })
         Thread {
             val err = inj.pushZygTargets()
             if (err != null) L.w("进程内供音：写白名单失败：$err") else L.i("进程内供音白名单：${pkgs.sorted().joinToString().ifEmpty { "（空）" }}")
+            checkZygRestart0()
+        }.start()
+    }
+
+    private fun zygAddedAt(): MutableMap<String, Long> = (prefs.getString("zyg_added", "") ?: "").split('\n').mapNotNull { l ->
+        val i = l.lastIndexOf('='); if (i <= 0) null else l.substring(0, i) to (l.substring(i + 1).toLongOrNull() ?: return@mapNotNull null)
+    }.toMap(LinkedHashMap())
+    private fun saveZygAddedAt(m: Map<String, Long>) { prefs.edit().putString("zyg_added", m.entries.joinToString("\n") { "${it.key}=${it.value}" }).apply() }
+
+    /** round10：检查白名单里哪些目标正在运行且需重启（后台线程） */
+    fun checkZygRestart() { if (_state.value.zygMode && _state.value.zygAvail) Thread { checkZygRestart0() }.start() }
+    private fun checkZygRestart0() {
+        val inj = com.taocrypt.micmask.inject.MicInjector
+        val m = zygAddedAt(); m.keys.retainAll(inj.zygTargets)
+        val list = runCatching { inj.zygStaleRunning(m) }.getOrDefault(emptyList())
+        _state.value = _state.value.copy(zygRestart = list)
+    }
+
+    /** round10：一键重启需要重启的目标应用（root 执行 am force-stop，用户重新打开后由 Zygisk 加载） */
+    fun restartZygTargets() {
+        val pkgs = _state.value.zygRestart
+        if (pkgs.isEmpty()) return
+        if (_state.value.liveOn) { toast(tr("请先关闭变声，再重启目标应用")); return }
+        Thread {
+            val err = com.taocrypt.micmask.inject.MicInjector.forceStopPkgs(pkgs)
+            if (err != null) { L.w("进程内供音：一键重启失败：$err"); toast(tr("重启失败：{0}", err)) }
+            else toast(tr("已结束 {0} 个应用，重新打开它们后进程内供音即生效", pkgs.size))
+            Thread.sleep(800); checkZygRestart0()
         }.start()
     }
 
@@ -3289,34 +3339,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         pickAudio(Uri.fromFile(f))
     }
 
-    /** 分享/打开方式进来的文件：模型类导入，音频送去文件变声；返回要打开的子页面（null=留在当前页） */
-    /** 返回要打开的二级页；"@sfx" = 跳到音效包页（[toSfx] = 用户选的是「导入到 MicMask 音效包」） */
+    /**
+     * 分享 / 打开方式进来的文件（round10：分享菜单合并为一个「导入到 MicMask」，App 内按后缀分流）：
+     *  .mim3 → 导入音效包；模型文件（zip / pth / onnx / index / bin）→ 模型导入；
+     *  普通音频（mp3 / wav / m4a / ogg / flac 等，或 MIME 以 audio/ 开头）→ 弹窗二选一「文件变声 / 加入音效包」；其余提示无法识别。
+     * toSfx：旧版 .SfxImport 别名（已删除）的入口标记，保留兼容：为 true 时音频直接加入音效包不再询问。
+     * 返回要打开的页面（"@sfx" = 音效页，"file" = 文件变声），null = 不跳转（含等待用户在弹窗里选择）
+     */
     fun handleShared(uris: List<Uri>, toSfx: Boolean = false): String? {
         fun nameOf(u: Uri) = (runCatching { AudioIo.displayName(ctx, u) }.getOrNull() ?: u.lastPathSegment ?: "").lowercase()
         val names = uris.associateWith { nameOf(it) }
-        // 第 6 轮：.mim3（音效包）不管从哪个入口进来都导入音效包；选了「导入到音效包」时 mp3 等音频加进「我的音效」分组
-        val mim3 = uris.filter { names[it]!!.endsWith(".mim3") || (toSfx && SoundBoard.isMim3(ctx, it)) }
-        if (mim3.isNotEmpty() || toSfx) {
-            val rest = uris - mim3.toSet()
-            L.i("分享导入音效包：.mim3 ${mim3.size} 个，音频 ${rest.size} 个")
-            setSfxTab(0)
-            if (mim3.isNotEmpty()) importSounds(mim3, fx = true)
-            if (rest.isNotEmpty()) importToGroup(rest, tr("我的音效"))
-            if (rest.isEmpty() || toSfx) return "@sfx"
+        fun ext(u: Uri) = names[u]!!.substringAfterLast('.', "").substringBefore('?')
+        val mim3 = uris.filter { ext(it) == "mim3" || SoundBoard.isMim3(ctx, it) }
+        val models = (uris - mim3.toSet()).filter { ext(it) in SHARE_MODEL_EXT }
+        val audio = (uris - mim3.toSet() - models.toSet()).filter { u ->
+            ext(u) in SHARE_AUDIO_EXT || (ext(u) !in SHARE_KNOWN_OTHER && runCatching { ctx.contentResolver.getType(u) }.getOrNull()?.startsWith("audio/") == true)
         }
-        val others = uris - mim3.toSet()
-        val models = others.filter { names[it]!!.let { n -> n.endsWith(".onnx") || n.endsWith(".zip") || n.endsWith(".index") || n.endsWith(".bin") } }
-        val pth = others.filter { names[it]!!.endsWith(".pth") }
-        val audio = others - models.toSet() - pth.toSet()
-        L.i("分享导入：模型 ${models.size} 个，pth ${pth.size} 个，其他 ${audio.size} 个（${names.values.joinToString().take(200)}）")
-        if (models.isNotEmpty() || pth.isNotEmpty()) importModelFiles(models + pth)
+        val unknown = uris - mim3.toSet() - models.toSet() - audio.toSet()
+        L.i("分享导入：音效包 ${mim3.size} 个，模型 ${models.size} 个，音频 ${audio.size} 个，无法识别 ${unknown.size} 个（${names.values.joinToString().take(200)}）")
+        if (unknown.isNotEmpty()) toast(tr("无法识别：{0}。支持 .mim3 音效包、模型文件（zip / pth / onnx / index）和常见音频（mp3 / wav / m4a / ogg / flac 等）",
+            unknown.joinToString("、") { names[it]!!.ifEmpty { it.lastPathSegment ?: "?" } }.take(120)))
+        var route: String? = null
+        if (mim3.isNotEmpty()) { setSfxTab(0); importSounds(mim3, fx = true); route = "@sfx" }
+        if (models.isNotEmpty()) importModelFiles(models)
         if (audio.isNotEmpty()) {
-            if (_state.value.busy) { _state.value = _state.value.copy(toast = tr("正在转换，完成后再分享音频过来")); return null }
-            pickAudio(audio.first())
-            if (audio.size > 1) _state.value = _state.value.copy(toast = tr("一次只能变声一段，已打开第一个"))
-            return "file"
+            if (toSfx) { setSfxTab(0); importToGroup(audio, tr("我的音效")); return "@sfx" }
+            _state.value = _state.value.copy(shareAudioAsk = audio)
+            return null
         }
-        return null
+        return route
+    }
+
+    /** round10：分享进来的普通音频，用户在弹窗里选了去向。toFile=true → 文件变声（只取第一个），false → 加入音效包「我的音效」；返回要打开的页面 */
+    fun shareAudioChoose(toFile: Boolean?): String? {
+        val audio = _state.value.shareAudioAsk
+        _state.value = _state.value.copy(shareAudioAsk = emptyList())
+        if (audio.isEmpty() || toFile == null) { if (audio.isNotEmpty()) L.i("分享音频：用户取消"); return null }
+        L.i("分享音频 ${audio.size} 个 → ${if (toFile) "文件变声" else "加入音效包"}")
+        if (!toFile) { setSfxTab(0); importToGroup(audio, tr("我的音效")); return "@sfx" }
+        if (_state.value.busy) { _state.value = _state.value.copy(toast = tr("正在转换，完成后再分享音频过来")); return null }
+        pickAudio(audio.first())
+        if (audio.size > 1) _state.value = _state.value.copy(toast = tr("一次只能变声一段，已打开第一个"))
+        return "file"
     }
 
     /** QQ / 微信语音是 SILK 编码（文件头 #!SILK_V3，微信前面多一个 0x02），系统解码器不认 */

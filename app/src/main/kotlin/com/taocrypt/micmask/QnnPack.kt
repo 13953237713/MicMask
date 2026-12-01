@@ -55,6 +55,8 @@ object QnnPack {
         "SM8350" -> "V68"
         "SM8450", "SM8475" -> "V69"
         "SM8550", "SM7675", "SM7635" -> "V73"
+        // round10 P2：骁龙 7 Gen 3。依据 Google LiteRT supported_soc.csv「Qualcomm,SM7550,v73」；未真机验证，靠试跑失败退回 ORT / NEON
+        "SM7550" -> "V73"
         "SM8650", "SM8635" -> "V75"
         "SM8750", "SM8735" -> "V79"
         "SM8850", "SM8845" -> "V81"
