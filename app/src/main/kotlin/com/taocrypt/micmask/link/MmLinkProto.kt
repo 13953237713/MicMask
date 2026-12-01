@@ -367,17 +367,28 @@ object MmNet {
 
     fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
-    /** 按接口名与地址推断类型。Android 上第三方 VPN 一律是 tunN，只能按网段猜（EasyTier 默认 10.144.144.0/24，Tailscale 100.64.0.0/10） */
-    fun kindOf(iface: String, ip: String): Pair<String, String> {
+    /** Windows 等平台的虚拟网卡显示名关键字 → 隧道名（Windows 上接口名是 ethN / netN，只有显示名能认出 EasyTier / ZeroTier / WireGuard） */
+    private val VPN_DISPLAY = listOf("easytier" to "EasyTier", "zerotier" to "ZeroTier", "tailscale" to "Tailscale", "wireguard" to "WireGuard",
+        "wintun" to "", "openvpn" to "", "tap-windows" to "", "radmin" to "", "hamachi" to "", "sakura" to "", "n2n" to "")
+
+    /**
+     * 按接口名、显示名与地址推断类型。Android 上第三方 VPN 一律是 tunN，只能按网段猜（EasyTier 默认 10.144.144.0/24，Tailscale 100.64.0.0/10）；
+     * Windows 上 EasyTier / ZeroTier 的网卡名是 ethN，靠 [display]（NetworkInterface.displayName）识别（alpha.25 / 电脑 alpha.6 起）。[p2p] = 点对点接口。
+     */
+    fun kindOf(iface: String, ip: String, display: String = "", p2p: Boolean = false): Pair<String, String> {
         val n = iface.lowercase()
+        val d = display.lowercase()
+        val byDisplay = VPN_DISPLAY.firstOrNull { (k, _) -> d.contains(k) || n.contains(k) }
         val vpn = when {
             n.startsWith("tailscale") || n.startsWith("utun") && ip.startsWith("100.") || isCgnat(ip) || ip.lowercase().startsWith("fd7a:115c:a1e0") -> "Tailscale"
             n.startsWith("zt") -> "ZeroTier"
             Regex("^et(\\d+|_.*)?$").matches(n) || n.contains("easytier") || ip.startsWith("10.144.144.") -> "EasyTier"
+            byDisplay != null -> byDisplay.second
             else -> ""
         }
         val kind = when {
-            vpn.isNotEmpty() || n.startsWith("tun") || n.startsWith("tap") || n.startsWith("ppp") || n.startsWith("wg") || n.startsWith("ipsec") || n.startsWith("utun") -> "vpn"
+            vpn.isNotEmpty() || byDisplay != null || n.startsWith("tun") || n.startsWith("tap") || n.startsWith("ppp") || n.startsWith("wg") || n.startsWith("ipsec") || n.startsWith("utun") -> "vpn"
+            p2p && !n.startsWith("rmnet") && !n.startsWith("ccmni") && !n.startsWith("pdp") && !n.startsWith("v4-rmnet") -> "vpn"
             n.startsWith("wlan") && n != "wlan1" || n.startsWith("wifi") -> "wifi"
             n.startsWith("ap") || n.startsWith("swlan") || n == "wlan1" || n.startsWith("softap") -> "hotspot"
             n.startsWith("rndis") || n.startsWith("usb") || n.startsWith("ncm") -> "usb"
@@ -423,7 +434,7 @@ object MmNet {
                 if (v6 && !includeV6) return@mapNotNull null
                 val ip = (a.hostAddress ?: return@mapNotNull null).substringBefore('%')
                 if (ip.startsWith("169.254.")) return@mapNotNull null
-                val (k, v) = kindOf(ni.name, ip)
+                val (k, v) = kindOf(ni.name, ip, runCatching { ni.displayName ?: "" }.getOrDefault(""), runCatching { ni.isPointToPoint }.getOrDefault(false))
                 LocalAddr(ni.name, ip, k, v, v6)
             } }
             .let { l -> l + TsBridge.current.tailnetAddrs().filter { ip -> l.none { it.ip == ip } }.map { ip -> LocalAddr("tailscale", ip, "vpn", "Tailscale", ip.contains(':')) } }

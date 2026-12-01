@@ -99,68 +99,15 @@ private val Green = Color(0xFF2FB45A)
 private val Amber = Color(0xFFF29A0C)
 
 internal fun LazyListScope.linkPage(vm: MainViewModel, st: UiState) {
-    // round7：顶部四选一模式；下面只显示这个模式要用的卡片（发送类 → 发送卡，接收类 → 接收卡）
-    item(key = "link_mode_t") { SmallTitle(tr("模式")) }
-    item(key = "link_mode") { LinkModeCard() }
-    item(key = "link_main") { LinkMainCards(st) }
-    item(key = "link_adv") { LinkAdvanced() }
+    // alpha.25：回到 alpha.17 的布局——「发送」「接收」两张卡，可以同时开（去掉 alpha.19 的四选一模式）；「为对方变声」移到高级区
+    item(key = "link_send_t") { SmallTitle(tr("发送")) }
+    item(key = "link_send") { LinkSendCard(st) }
+    item(key = "link_recv_t") { SmallTitle(tr("接收")) }
+    item(key = "link_recv") { LinkRecvCard(st) }
+    item(key = "link_adv") { LinkAdvanced(st) }
     // 远程连接（Tailscale，实验）只在传音页（2.1.1-alpha.17 从设置挪来；第 6 轮删掉设置里的跳转）
     item(key = "link_ts") { LinkTailscaleSection() }
     item(key = "link_end") { Spacer(Modifier.height(24.dp)) }
-}
-
-// ------------------------------------------------------------------ 模式（round7）
-
-private class ModeItem(val mode: Int, val title: String, val desc: String)
-
-@Composable
-private fun LinkModeCard() {
-    val ls by LinkHub.state.collectAsStateWithLifecycle()
-    val mm = ls.proto == LinkHub.PROTO_MM
-    val primary = MiuixTheme.colorScheme.primary
-    val summary = MiuixTheme.colorScheme.onSurfaceVariantSummary
-    val items = listOf(
-        // round10：显示顺序 发送变声 → 接收注入 → 为对方变声 → 请对方代为变声（模式编号不变）
-        ModeItem(LinkHub.MODE_SEND, tr("发送变声"), tr("把本机的声音（变声中是变声后的）发到电脑或另一台手机")),
-        ModeItem(LinkHub.MODE_RECV, tr("接收注入"), tr("收到的声音替代麦克风，送进本机的目标应用")),
-        ModeItem(LinkHub.MODE_VC_NODE, tr("为对方变声"), tr("本机当推理节点：用当前音色替连过来的手机变声并传回")),
-        ModeItem(LinkHub.MODE_VC_REQ, tr("请对方代为变声"), tr("本机太卡时：原声发给另一台手机，它变声后传回，本机注入目标应用")),
-    )
-    Card(Modifier.fillMaxWidth().padding(LinkPad)) {
-        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            items.forEach { it ->
-                val i = it.mode
-                val enabled = mm || i == LinkHub.MODE_SEND || i == LinkHub.MODE_RECV
-                val on = ls.mode == i
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(if (on) primary.copy(alpha = 0.10f) else Color.Transparent)
-                    .clickable(enabled = enabled && !on) { LinkHub.setMode(i) }.padding(horizontal = 8.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(20.dp).clip(CircleShape).background(if (on) primary else summary.copy(alpha = if (enabled) 0.35f else 0.15f)), contentAlignment = Alignment.Center) {
-                        Box(Modifier.size(if (on) 8.dp else 14.dp).clip(CircleShape).background(if (on) MiuixTheme.colorScheme.onPrimary else MiuixTheme.colorScheme.surface))
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(it.title, fontSize = 16.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (enabled) MiuixTheme.colorScheme.onSurface else summary)
-                        Text(if (enabled) it.desc else tr("仅 MicMask 自有协议可用"), fontSize = 13.sp, color = summary)
-                    }
-                }
-            }
-        }
-        if (ls.modeNote.isNotEmpty()) Text(ls.modeNote, fontSize = 13.sp, color = MiuixTheme.colorScheme.error,
-            modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 10.dp))
-    }
-}
-
-@Composable
-private fun LinkMainCards(st: UiState) {
-    val ls by LinkHub.state.collectAsStateWithLifecycle()
-    Column {
-        when (ls.mode) {
-            LinkHub.MODE_RECV, LinkHub.MODE_VC_NODE -> { SmallTitle(tr("接收")); LinkRecvCard(st) }
-            else -> { SmallTitle(tr("发送")); LinkSendCard(st) }
-        }
-    }
 }
 
 // ------------------------------------------------------------------ 小部件
@@ -276,14 +223,11 @@ private fun LinkSendCard(st: UiState) {
 
     val tsu by LinkTailscale.state.collectAsStateWithLifecycle()
     Card(Modifier.fillMaxWidth().padding(LinkPad)) {
-        val vcReq = mm && ls.mode == LinkHub.MODE_VC_REQ
+        // alpha.25：代为变声改为自动（本机「接收」开着、对方开着「为对方变声」时才请求），这里只显示状态
+        val vcReq = mm && ls.vcRemote
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            // round7：「请对方代为变声」模式下对方节点的状态（开关已并入顶部模式选择，接收会自动打开）
-            if (vcReq) Text(when {
-                ls.txPhase == 2 && ls.vcPeerMissing -> tr("对方没选「为对方变声」模式或版本过旧：暂不发送原声")
-                ls.txPhase == 2 && ls.vcPeer.isNotEmpty() -> ls.vcPeer
-                else -> tr("连接一台选了「为对方变声」模式的手机，回传的变声声音会注入本机目标应用")
-            }, fontSize = 14.sp, color = if (ls.txPhase == 2 && ls.vcPeerMissing) MiuixTheme.colorScheme.error else primary)
+            if (vcReq) Text(tr("对方正在为本机变声（发原声，回传的变声声音注入本机目标应用）") + if (ls.vcPeer.isNotEmpty()) "\n" + ls.vcPeer else "", fontSize = 14.sp, color = primary)
+            if (ls.modeNote.isNotEmpty()) Text(ls.modeNote, fontSize = 13.sp, color = MiuixTheme.colorScheme.error)
             // 状态
             when {
                 ls.txPhase == 2 -> StatusLine(if (ls.vcRemote && ls.vcPeerMissing) 3 else 2, tr("已连接 {0}", ls.txTarget), latencyChips(ls),
@@ -297,11 +241,11 @@ private fun LinkSendCard(st: UiState) {
             }
 
             // 已保存设备
-            val saved = ls.saved.filter { it.proto == ls.proto && (!vcReq || it.phone) }
+            val saved = ls.saved.filter { it.proto == ls.proto }
             if (saved.isNotEmpty()) {
                 SectionLabel(tr("已保存设备"))
                 saved.forEach { d ->
-                    val online = ls.devices.any { x -> LinkHub.savedFor(x)?.key == d.key && LinkHub.deviceFits(x, ls.mode) }
+                    val online = ls.devices.any { x -> LinkHub.savedFor(x)?.key == d.key && LinkHub.deviceFits(x) }
                     val sub = buildList {
                         add(if (d.host.isNotEmpty()) "${d.host}${if (d.port != defPort) ":${d.port}" else ""}" else tr("地址未知"))
                         if (!d.isTarget) add(tr("曾连到本机"))
@@ -319,16 +263,17 @@ private fun LinkSendCard(st: UiState) {
                 Text(if (ls.discovering) tr("搜索中…") else tr("搜索"), fontSize = 15.sp, color = if (ls.discovering || ls.txOn) summary else primary,
                     modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = !ls.discovering && !ls.txOn) { LinkHub.discoverFor(20_000) }.padding(horizontal = 8.dp, vertical = 4.dp))
             }
-            // round7：按模式过滤（mDNS 能力位）：代为变声只列开着「为对方变声」的手机
-            val nearby = ls.devices.filter { LinkHub.savedFor(it) == null && LinkHub.deviceFits(it, ls.mode) }
+            // 按 mDNS 能力位过滤：列出能接收或能「为对方变声」的设备
+            val nearby = ls.devices.filter { LinkHub.savedFor(it) == null && LinkHub.deviceFits(it) }
             if (nearby.isEmpty()) Text(when {
-                ls.discovering -> if (vcReq) tr("正在查找选了「为对方变声」模式的手机…") else if (mm) tr("正在查找开着「接收」的 MicMask 电脑版或手机…") else tr("正在查找 MicYou 电脑端或开着「接收」的手机…")
+                ls.discovering -> if (mm) tr("正在查找开着「接收」的 MicMask 电脑版或手机…") else tr("正在查找 MicYou 电脑端或开着「接收」的手机…")
                 ls.searchEmpty -> tr("没有找到。两台设备要在同一个 Wi-Fi / 热点里；跨网段或用 EasyTier、Tailscale 组网时搜不到，请在下面手填对方 IP")
                 ls.txOn -> tr("发送中，停止后可搜索其他设备")
                 else -> tr("点「搜索」查找同一 Wi-Fi 里的设备")
             }, fontSize = 14.sp, color = summary)
             nearby.forEach { d ->
-                DeviceRow(d.phone, d.name, "${d.host}:${d.port}", null, enabled = !ls.txOn, active = false,
+                val node = d.caps >= 0 && d.caps and MmLink.CAP_VC_NODE != 0
+                DeviceRow(d.phone, d.name, "${d.host}:${d.port}" + (if (node) " · " + tr("可为对方变声") else ""), null, enabled = !ls.txOn, active = false,
                     onClick = { connectTo(d.host, d.port, d.name, "", LinkHub.codeFor(d)) })
             }
 
@@ -470,29 +415,16 @@ private fun LinkRecvCard(st: UiState) {
     val mm = ls.proto == LinkHub.PROTO_MM
     LaunchedEffect(Unit) { LinkHub.refreshIps() }
     Card(Modifier.fillMaxWidth().padding(LinkPad)) {
-        SwitchPreference(checked = ls.rxOn, onCheckedChange = { if (it) LinkHub.startReceive() else LinkHub.stopReceive() }, title = tr("接收"),
+        SwitchPreference(checked = ls.rxWant, onCheckedChange = { LinkHub.setReceive(it) }, title = tr("接收"),
             summary = if (st.speakerMode) tr("普通模式只能外放播放，不能注入其他应用") else tr("收到的声音替代麦克风送进目标应用"))
-        // 第 5 轮 推理节点（强机侧）：连到本机「接收」的手机请求代为变声时，用本机当前音色推理后在同一连接回传
-        if (mm) {
-            var load by remember { mutableStateOf("") }
-            LaunchedEffect(ls.vcNode) { while (ls.vcNode) { load = LinkHub.loadText(); kotlinx.coroutines.delay(2000) } }
-            // round7：开关并入顶部模式选择（选「为对方变声」自动打开它和接收），这里只显示节点状态
-            if (ls.vcNode) Text(when {
-                    ls.vcServing.isNotEmpty() -> tr("正在为「{0}」变声 · {1}", ls.vcServing, ls.vcNodeLine.ifEmpty { load })
-                    else -> tr("等待对方请求") + (if (ls.vcNodeLine.isNotEmpty()) " · " + ls.vcNodeLine else "") + (if (load.isNotEmpty()) " · $load" else "")
-                }, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), fontSize = 14.sp, color = primary)
-            // 第 6 轮：推理前处理（沿用本机的降噪 / 静音门限 / 声纹门限）
-            if (ls.vcNode) {
-                WindowDropdownPreference(items = listOf(tr("跟随本机设置"), tr("开"), tr("关")), selectedIndex = ls.vcNodeDn, title = tr("对方原声降噪"),
-                    summary = tr("推理前先降噪（本机的输入降噪），避免把对方的环境噪声也变声"), onSelectedIndexChange = { LinkHub.setVcNodeCfg(dn = it) })
-                SwitchPreference(checked = ls.vcNodeGate, onCheckedChange = { LinkHub.setVcNodeCfg(gate = it) }, title = tr("对方静音时不推理"),
-                    summary = tr("沿用本机的静音门限：对方没说话的块直接回静音，省算力、底噪不会被唱出来"))
-                SwitchPreference(checked = ls.vcNodeVp, onCheckedChange = { LinkHub.setVcNodeCfg(vp = it) }, title = tr("用对方的声纹过滤旁人"),
-                    summary = tr("对方开了声纹门限时，它的声纹会发过来，本机推理前按它判断（需要本机已下载声纹模型）"))
-            }
-        }
+        // alpha.25：「为对方变声」开关在高级区；开着时监听端也在运行，这里只显示一行状态
+        if (mm && ls.vcNode) Text(when {
+                ls.vcServing.isNotEmpty() -> tr("正在为「{0}」变声 · {1}", ls.vcServing, ls.vcNodeLine.ifEmpty { tr("运行中") })
+                ls.rxWant -> tr("「为对方变声」已开（高级）：等待对方请求")
+                else -> tr("「为对方变声」已开（高级）：本机在监听但不注入收到的声音，配对码和地址见下")
+            }, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), fontSize = 14.sp, color = primary)
         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (ls.rxOn) {
+            if (ls.rxOn && ls.rxWant) {
                 if (ls.rxPeer != null) StatusLine(2, tr("已连接 {0}", ls.rxPeer!!), buildList {
                     if (ls.rxCrypto.isNotEmpty()) add(if (ls.rxCrypto == tr("已加密")) tr("🔒 已加密") else tr("⚠ {0}", ls.rxCrypto))
                     add(if (ls.rxLatency >= 0) tr("延迟 {0} ms", ls.rxLatency) else tr("延迟 —"))
@@ -501,11 +433,10 @@ private fun LinkRecvCard(st: UiState) {
                     add(if (ls.rxInjecting) tr("注入中") else if (ls.rxPlayback) tr("外放中") else tr("未出声"))
                 }, if (!ls.rxInjecting && !ls.rxPlayback) ls.rxStatus else "")
                 else StatusLine(1, tr("等待发送端连接…"), detail = ls.rxStatus.takeIf { it.isNotEmpty() && !it.startsWith(tr("等待发送端连接…")) } ?: "")
-            } else if (ls.rxStatus.isNotEmpty() && ls.rxStatus != tr("已关闭")) StatusLine(3, ls.rxStatus)
-            if (ls.rxOn && st.liveOn && !ls.rxInjecting) Text(tr("变声正在运行：接收的声音改为外放（停止变声后自动改回注入）"), fontSize = 14.sp, color = primary)
-            if (ls.rxOn && ls.txOn && ls.biDir) Text(tr("双向会开本机麦，部分 App 可能被系统静音"), fontSize = 14.sp, color = primary)
-            if (ls.rxOn && ls.txOn && ls.txHold) Text(tr("自动连接的发送已暂停（接收注入时不开本机麦）；需要双向请手动点一下发送的设备"), fontSize = 13.sp, color = summary)
-            else if (ls.rxOn && ls.txOn) Text(tr("同时在发送：接收注入时发送取的是真麦，不会把收到的声音发回去；外放播放时请戴耳机，否则对方会听到回声"), fontSize = 13.sp, color = summary)
+            } else if (!ls.rxOn && ls.rxStatus.isNotEmpty() && ls.rxStatus != tr("已关闭")) StatusLine(3, ls.rxStatus)
+            if (ls.rxOn && ls.rxWant && st.liveOn && !ls.rxInjecting) Text(tr("变声正在运行：接收的声音改为外放（停止变声后自动改回注入）"), fontSize = 14.sp, color = primary)
+            if (ls.rxOn && ls.rxWant && ls.txOn && ls.biDir) Text(tr("双向会开本机麦，部分 App 可能被系统静音"), fontSize = 14.sp, color = primary)
+            if (ls.rxOn && ls.rxWant && ls.txOn) Text(tr("同时在发送：接收注入时发送取的是真麦，不会把收到的声音发回去；外放播放时请戴耳机，否则对方会听到回声"), fontSize = 13.sp, color = summary)
 
             if (mm) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 SectionLabel(tr("配对码"))
@@ -568,7 +499,7 @@ private fun LinkTailscaleSection() {
 // ------------------------------------------------------------------ 高级
 
 @Composable
-private fun LinkAdvanced() {
+private fun LinkAdvanced(st: UiState) {
     val ls by LinkHub.state.collectAsStateWithLifecycle()
     // round10：每次进入页面默认收起（不跨页面保留展开状态）
     var open by remember { mutableStateOf(false) }
@@ -580,7 +511,8 @@ private fun LinkAdvanced() {
     Column {
         Row(Modifier.fillMaxWidth().clickable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
             SmallTitle(tr("高级"), Modifier.weight(1f))
-            if (!open) Text(listOf(if (ls.auto) tr("自动连接开") else tr("自动连接关"), if (ls.proto == LinkHub.PROTO_MM) "MicMask" else "MicYou").joinToString(" · ") + "  ",
+            if (!open) Text(listOfNotNull(if (ls.auto) tr("自动连接开") else tr("自动连接关"), if (ls.proto == LinkHub.PROTO_MM) "MicMask" else "MicYou",
+                if (ls.vcNode && ls.proto == LinkHub.PROTO_MM) tr("为对方变声开") else null).joinToString(" · ") + "  ",
                 fontSize = 13.sp, color = summary, maxLines = 1)
             Text(if (open) tr("收起 ▴") else tr("展开 ▾"), Modifier.padding(end = 28.dp), fontSize = 13.sp, color = summary)
         }
@@ -596,7 +528,7 @@ private fun LinkAdvanced() {
                 enabled = !busy, onSelectedIndexChange = { codec = it; LinkHub.setCodecPref(it) })
             if (ls.proto == LinkHub.PROTO_MM) {
                 WindowDropdownPreference(items = listOf(tr("关"), tr("自动（远端回传优先，没有时听原声）"), tr("只听远端回传")), selectedIndex = ls.monMode, title = tr("传音耳返"),
-                    summary = tr("远程时本机没有变声结果：代为变声时放对方传回的变声声音；普通发送时请对方回传它收到的声音（低码率）；都没有时可放本地原声（会标明是原声）。请戴耳机") +
+                    summary = tr("耳返放最终送进目标应用的那路：接收注入时放收到并注入的声音（例如电脑变声软件传回的）；只发送且本机在变声时放本机变声结果；只发送、没变声时请对方回传它收到的声音（低码率），都没有时可放本地原声（会标明是原声）。请戴耳机") +
                         if (ls.monSrc.isNotEmpty()) "\n" + tr("当前：{0}{1}", ls.monSrc, if (ls.monMs >= 0) tr(" · 延迟 {0} ms", ls.monMs) else "") else "",
                     onSelectedIndexChange = { LinkHub.setMonMode(it) })
             }
@@ -636,6 +568,28 @@ private fun LinkAdvanced() {
                     }
                 }
             }
+            // alpha.25：「为对方变声」从模式选择移到高级区，与「发送」「接收」独立
+            if (ls.proto == LinkHub.PROTO_MM) {
+                var load by remember { mutableStateOf("") }
+                LaunchedEffect(ls.vcNode) { while (ls.vcNode) { load = LinkHub.loadText(); kotlinx.coroutines.delay(2000) } }
+                SwitchPreference(checked = ls.vcNode, onCheckedChange = { LinkHub.setVcNode(it) }, title = tr("为对方变声"),
+                    summary = when {
+                        !ls.vcNode -> tr("本机当推理节点：连过来的设备（另一台手机或电脑）请求时，用本机当前音色替它变声并传回。只帮对方变声，不会把对方的声音注入本机（要注入请打开「接收」）")
+                        ls.vcServing.isNotEmpty() -> tr("正在为「{0}」变声 · {1}", ls.vcServing, ls.vcNodeLine.ifEmpty { load })
+                        else -> tr("等待对方请求") + (if (ls.vcNodeLine.isNotEmpty()) " · " + ls.vcNodeLine else "") + (if (load.isNotEmpty()) " · $load" else "")
+                    } + if (ls.vcNode && st.liveOn) "\n" + tr("⚠ 本机也在变声：两路推理同时跑会抢算力，可能卡顿") else "")
+                if (ls.vcNode) {
+                    // 第 6 轮：推理前处理（沿用本机的降噪 / 静音门限 / 声纹门限）
+                    WindowDropdownPreference(items = listOf(tr("跟随本机设置"), tr("开"), tr("关")), selectedIndex = ls.vcNodeDn, title = tr("对方原声降噪"),
+                        summary = tr("推理前先降噪（本机的输入降噪），避免把对方的环境噪声也变声"), onSelectedIndexChange = { LinkHub.setVcNodeCfg(dn = it) })
+                    SwitchPreference(checked = ls.vcNodeGate, onCheckedChange = { LinkHub.setVcNodeCfg(gate = it) }, title = tr("对方静音时不推理"),
+                        summary = tr("沿用本机的静音门限：对方没说话的块直接回静音，省算力、底噪不会被唱出来"))
+                    SwitchPreference(checked = ls.vcNodeVp, onCheckedChange = { LinkHub.setVcNodeCfg(vp = it) }, title = tr("用对方的声纹过滤旁人"),
+                        summary = tr("对方开了声纹门限时，它的声纹会发过来，本机推理前按它判断（需要本机已下载声纹模型）"))
+                }
+                SwitchPreference(checked = ls.vcAuto, onCheckedChange = { LinkHub.setVcAuto(it) }, title = tr("自动请对方变声"),
+                    summary = tr("本机「接收」开着时，连上开着「为对方变声」的设备就请它替本机变声：发原声，传回的变声声音注入本机。关掉则只做普通收发"))
+            }
             ArrowPreference(title = tr("使用说明"), summary = tr("电脑端、USB、跨网络（EasyTier / Tailscale）"), onClick = { help = true })
         }
     }
@@ -647,17 +601,20 @@ private fun LinkAdvanced() {
             Text(modifier = Modifier.fillMaxWidth().heightIn(max = maxH).verticalScroll(rememberScrollState()), text = (if (ls.proto == LinkHub.PROTO_MM) listOf(
                 tr("· 加密：配对码换算出密钥（SPAKE2 + AES-GCM），不知道配对码的人连不上、也听不到。"),
                 tr("· 电脑：装 MicMask 电脑版并打开「接收」，这里点它、输入电脑上的配对码。USB 连接时在电脑上执行 adb reverse tcp:47310 tcp:47310，再手填 127.0.0.1。"),
-                tr("· 手机之间：一台选「接收注入」模式（注入需要 Shizuku / ROOT / 系统权限），另一台选「发送变声」后点它；建议同一个 5 GHz Wi-Fi 或一台开热点。"),
+                tr("· 手机之间：一台打开「接收」（注入需要 Shizuku / ROOT / 系统权限），另一台在「发送」里点它；建议同一个 5 GHz Wi-Fi 或一台开热点。"),
                 tr("· 跨网络：两台设备用 EasyTier、Tailscale、ZeroTier 组网后，手填对方「本机地址」里标着 VPN 的那个 IP（局域网搜索跨不了网段）。连接超时多半是电脑防火墙没放行 TCP/UDP 47310，Windows 常把虚拟网卡当成「公用网络」。"),
                 tr("· 自动连接：连上过的设备会被记住（按设备 ID，换了 IP 也认得），打开 App 时自动连上，断线后自动重连。"),
                 tr("· 远程连接：在传音页最下方（默认收起）。两台设备不在同一网络时，打开后下载插件并登录同一个 Tailscale 账号，再从列表里选对方。"),
                 tr("· 扫码：接收端打开「接收」后页面上有二维码，发送端点「扫码」即可连上，不用手填地址和配对码。"),
-                tr("· 模式：页面顶部四选一——发送变声、接收注入、为对方变声（本机当推理节点）、请对方代为变声（本机太卡时把原声发给另一台手机，它变声后传回，本机注入目标应用）。后两种只在 MicMask 自有协议下可用。选发送会停掉接收，选接收会停掉发送；变声运行时接收的声音改为外放。"),
+                tr("· 同时收发：「发送」和「接收」可以同时开。发送的内容自动选：接收注入时发真麦（不会把收到的声音发回去）；否则本机在变声就发变声后的声音；没变声时发原声。变声运行时接收的声音改为外放。"),
+                tr("· 为对方变声（高级）：本机当推理节点，替连过来的设备变声并传回；只帮变声，不注入对方的声音。本机「接收」开着时，连上开着「为对方变声」的设备会自动请它代为变声（高级里可关）。"),
+                tr("· 电脑上的变声软件（RVC 等）：手机打开「发送」和「接收」并连电脑；电脑开「接收」和「发送」，「播放到」选软件的输入、软件输出接回电脑的「输入通道」。手机发原声，电脑软件处理后传回，手机注入目标应用。"),
+                tr("· 耳返：放最终送进目标应用的那路——接收注入时听到的是传回并注入的声音，只发送时是本机变声结果。"),
                 tr("· 跨网络很卡：UDP 不通时声音走 TCP，延迟和断流都会多一些，接收缓冲会自动加大；Windows 防火墙放行 UDP 47310 后通常能切到 UDP。"),
             ) else listOf(
                 tr("· 不加密：只在自己的 Wi-Fi 或手机热点里使用，公共网络下别人可能截获声音。"),
                 tr("· 电脑端：装 MicYou 电脑端并打开，选它或填电脑 IP 即可；USB 连接时在电脑上执行 adb reverse tcp:8554 tcp:8554，再填 127.0.0.1。"),
-                tr("· 手机之间：一台选「接收注入」模式（需要 Shizuku/ROOT/系统权限才能注入），另一台选「发送变声」后选它；建议连同一个 5 GHz Wi-Fi 或一台开热点。"),
+                tr("· 手机之间：一台打开「接收」（需要 Shizuku/ROOT/系统权限才能注入），另一台在「发送」里选它；建议连同一个 5 GHz Wi-Fi 或一台开热点。"),
                 tr("· 暂不支持电脑 → 手机（MicYou 电脑端只收不发），后续版本提供。接收只支持 PCM，MicYou 安卓端（Opus）暂不能当发送端。"),
             )).joinToString("\n\n"), fontSize = 14.sp, lineHeight = 21.sp)
             TextButton(tr("知道了"), onClick = { help = false }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())

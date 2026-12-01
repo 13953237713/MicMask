@@ -77,18 +77,16 @@ data class LinkState(
     val addrs: List<MmNet.LocalAddr> = emptyList(),
     /** 上一次搜索结束时一个设备也没找到（提示跨网段请手填） */
     val searchEmpty: Boolean = false,
-    /** 自动连接的发送在「接收注入」期间暂停（不开本机麦，只保活连接）；用户手动点发送才改为双向（2.1.1 phone15） */
-    val txHold: Boolean = false,
     /** 双向：接收注入 + 发送取真麦（会开本机麦，部分 App 可能被系统并发录音仲裁静音） */
     val biDir: Boolean = false,
     // 推理节点（第 5 轮）
-    /** 弱机：请对方代为变声（本机发原声，对方变声后回传注入） */
+    /** 弱机：正在请对方代为变声（alpha.25 起自动：本机「接收」开着、对方开着「为对方变声」时才请求；本机发原声，对方变声后回传注入） */
     val vcRemote: Boolean = false,
     /** 弱机：对方节点状态（一行：音色、负载、温度、推理耗时）；空 = 对方没开 / 没连上 */
     val vcPeer: String = "",
     /** 弱机：对方没开「为对方变声」或版本过旧，暂不发原声 */
     val vcPeerMissing: Boolean = false,
-    /** round8：模式被自动切换时的一句原因（例如代为变声连上了不支持的设备 → 切回发送变声）；空 = 没有。用户再选模式时清掉 */
+    /** 代为变声自动停止请求时的一句原因（alpha.25：对方关了「为对方变声」/ 忙 → 改为普通发送）；空 = 没有 */
     val modeNote: String = "",
     /** 强机：为对方变声开关 */
     val vcNode: Boolean = false,
@@ -123,8 +121,10 @@ data class LinkState(
     val ips: List<String> = emptyList(),
     val devices: List<LinkDevice> = emptyList(),
     val discovering: Boolean = false,
-    /** round7 传音模式（四选一）：0 发送变声 1 接收注入 2 请对方代为变声 3 为对方变声 */
-    val mode: Int = 0,
+    /** alpha.25：「接收」开关（收到的声音注入 / 外放）。监听端（[rxOn]）在「接收」或「为对方变声」开着时运行 */
+    val rxWant: Boolean = false,
+    /** alpha.25：高级「自动请对方变声」（默认开） */
+    val vcAuto: Boolean = true,
 )
 
 /** 发送连接的统一外观：MicYou 兼容（MicYouClient）与 MicMask 自有（MmSession）各一个适配器 */
@@ -253,12 +253,13 @@ object LinkHub {
     fun init(ctx: Context) {
         if (app != null) return
         app = ctx.applicationContext
+        migrateLayout()
+        rxInj = rxWanted()
         proto = prefs()?.getInt("link_proto", PROTO_MM)?.takeIf { it == PROTO_MM || it == PROTO_MICYOU } ?: PROTO_MM
         upd { it.copy(name = deviceName(), proto = proto, code = if (proto == PROTO_MM) pairCode() else "", saved = loadSaved(), auto = autoOn(),
-            vcRemote = prefs()?.getBoolean("link_vc_req", false) ?: false, vcNode = prefs()?.getBoolean("link_vc_node", false) ?: false,
+            vcRemote = false, vcNode = prefs()?.getBoolean("link_vc_node", false) ?: false, rxWant = rxInj, vcAuto = vcAutoOn(),
             plainOn = plainOn(), monMode = monMode(), overlay = prefs()?.getBoolean("link_overlay", false) ?: false,
-            vcNodeDn = prefs()?.getInt("link_vc_dn", 0) ?: 0, vcNodeGate = prefs()?.getBoolean("link_vc_gate", true) ?: true, vcNodeVp = prefs()?.getBoolean("link_vc_vp", true) ?: true,
-            mode = loadMode()) }
+            vcNodeDn = prefs()?.getInt("link_vc_dn", 0) ?: 0, vcNodeGate = prefs()?.getBoolean("link_vc_gate", true) ?: true, vcNodeVp = prefs()?.getBoolean("link_vc_vp", true) ?: true) }
         LinkMonitor.mode = monMode()
         // 远程连接（Tailscale，实验，第 5 轮）：上次开着且插件已下载 → 后台启动节点
         runCatching { LinkTailscale.init(ctx) }.onFailure { L.w("传音：Tailscale 初始化失败：${it.message}") }
@@ -353,7 +354,14 @@ object LinkHub {
         L.i("传音：自动连接 ${if (on) "开" else "关"}")
     }
     private fun rxWanted(): Boolean = prefs()?.getBoolean("link_rx_want", false) ?: false
-    private fun setRxWanted(v: Boolean) { prefs()?.edit()?.putBoolean("link_rx_want", v)?.apply() }
+    private fun setRxWanted(v: Boolean) { prefs()?.edit()?.putBoolean("link_rx_want", v)?.apply(); rxInj = v; upd { it.copy(rxWant = v) }; writeLegacy() }
+    /** alpha.25：「接收」开着（缓存，网络线程每包读）：收到的声音才注入 / 外放；只开「为对方变声」时监听端也在跑，但不注入别人的声音 */
+    @Volatile private var rxInj = false
+    /** 监听端要不要开：「接收」或「为对方变声」任一开着 */
+    private fun listenWanted() = rxWanted() || vcNodeOn()
+    /** alpha.25：自动连接时要不要发起发送（用户手动连过 = 要；手动点了停止 = 不要）。替代 alpha.19 模式层里的「发送类模式」 */
+    private fun txWanted(): Boolean = prefs()?.getBoolean("link_tx_want", true) ?: true
+    private fun setTxWanted(v: Boolean) { if (txWanted() != v) { prefs()?.edit()?.putBoolean("link_tx_want", v)?.apply(); writeLegacy() } }
 
     /** 用户手动点了「停止发送」：本次进程里不再自动发起，直到用户再手动开始 */
     @Volatile private var userStoppedTx = false
@@ -378,15 +386,10 @@ object LinkHub {
      */
     fun autoKick(reason: String) {
         if (app == null || !autoOn()) return
-        if (rxWanted() && !rxRun) { L.i("传音：自动连接 恢复接收（$reason）"); startReceive(user = false) }
-        if (txRun || userStoppedTx) return
-        // round7：「接收注入」「为对方变声」模式不自动发起发送（单选模式）
-        if (_state.value.mode == MODE_RECV || _state.value.mode == MODE_VC_NODE) return
-        // phone15：正在接收某台设备（握手已成功）时，自动连接不顺带向它发送（发送会取真麦 → 开本机麦 → 并发录音仲裁静音目标 App）。
-        // 只有用户手动点发送才双向
-        val rxId = rxPeerId
-        val cands = savedTargets().filter { rxId.isEmpty() || it.id.isEmpty() || !sameDev(it.id, rxId) }
-        if (rxId.isNotEmpty() && cands.size < savedTargets().size) L.i("传音：自动连接 跳过向「正在发来音频的设备」发送（ID ${rxId.take(8)}），只有手动点发送才双向")
+        if (listenWanted() && !rxRun) { L.i("传音：自动连接 恢复${if (rxWanted()) "接收" else "监听（为对方变声）"}（$reason）"); startReceive(user = false) }
+        if (txRun || userStoppedTx || !txWanted()) return
+        // alpha.25：恢复 alpha.17 的「发送」「接收」两张卡同时可开：接收注入时也自动连已保存设备发送（发真麦，防回环），不再跳过正在发来音频的同一台设备
+        val cands = savedTargets()
         if (cands.isEmpty()) return
         if (!hasMic() && !MicInjector.liveOn) { L.i("传音：自动连接 跳过发送：没有录音权限"); return }
         autoWindowUntil = System.currentTimeMillis() + 20_000
@@ -397,7 +400,6 @@ object LinkHub {
 
     private fun savedTargets(): List<TxTarget> = _state.value.saved
         .filter { it.isTarget && it.proto == proto && it.host.isNotEmpty() && (proto != PROTO_MM || it.code.length == 6) }
-        .filter { _state.value.mode != MODE_VC_REQ || it.phone }   // round7：代为变声只连手机（电脑版不能当推理节点）
         .sortedByDescending { it.lastOk }.take(3)
         .map { TxTarget(it.host, it.port, it.label, it.code, it.id) }
 
@@ -408,15 +410,7 @@ object LinkHub {
             L.i("传音：自动连接 mDNS 认出已保存设备「${sv.label}」（ID ${sv.id.take(8)}）新地址 ${d.host}:${d.port}（原 ${sv.host}:${sv.port}）")
             storeSaved(_state.value.saved.map { if (it.key == sv.key) it.copy(host = d.host, port = d.port) else it })
         }
-        val rxId = rxPeerId
-        if (rxId.isNotEmpty() && sv.id.isNotEmpty() && sameDev(sv.id, rxId) && autoOn() && !txRun && System.currentTimeMillis() < autoWindowUntil) {
-            L.i("传音：自动连接 mDNS 发现「${sv.label}」，它正在向本机发送音频 → 不自动反向发送（只有手动点发送才双向）")
-            return
-        }
-        // round8：代为变声模式下 mDNS 发现的设备也要能当推理节点（是手机、广播了「为对方变声」或没广播能力位），不连不支持的
-        if (_state.value.mode == MODE_VC_REQ && sv.phone && !deviceFits(d, MODE_VC_REQ) && autoOn() && !txRun && System.currentTimeMillis() < autoWindowUntil)
-            L.i("传音：自动连接 跳过「${sv.label}」：它没开「为对方变声」（mDNS caps=${d.caps}），代为变声模式不连")
-        if (autoOn() && !txRun && !userStoppedTx && (_state.value.mode == MODE_SEND || (_state.value.mode == MODE_VC_REQ && sv.phone && deviceFits(d, MODE_VC_REQ))) && System.currentTimeMillis() < autoWindowUntil && sv.isTarget && sv.proto == proto && (proto != PROTO_MM || sv.code.length == 6)) {
+        if (autoOn() && !txRun && !userStoppedTx && txWanted() && deviceFits(d) && System.currentTimeMillis() < autoWindowUntil && sv.isTarget && sv.proto == proto && (proto != PROTO_MM || sv.code.length == 6)) {
             L.i("传音：自动连接 mDNS 发现已配对设备「${sv.label}」→ 连接 ${d.host}:${d.port}")
             launchTx(listOf(TxTarget(d.host, d.port, sv.label, sv.code, sv.id)), auto = true)
         }
@@ -474,10 +468,13 @@ object LinkHub {
         if (codecPref() == 1) MmLink.CODEC_PCM16 else MmLink.CODEC_OPUS, followPeerCodec = true, plainInTunnel = plainOn(), extraCaps = MmLink.CAP_MON)
 
     /** 发送连接的意图：发；「接收」也开着（自有协议）时同时声明收——对端若也在发，可以直接在这条连接上回传（同一条会话双向） */
-    private fun txIntent() = MmLink.CAP_SEND or (if ((rxRun && rxProto == PROTO_MM) || vcRemoteOn()) MmLink.CAP_RECV else 0) or (if (vcRemoteOn()) MmLink.CAP_VC_REQ else 0) or
+    private fun txIntent() = MmLink.CAP_SEND or (if ((rxRun && rxInj && rxProto == PROTO_MM) || vcReqNow) MmLink.CAP_RECV else 0) or (if (vcReqNow) MmLink.CAP_VC_REQ else 0) or
         (if (monWanted()) MmLink.CAP_MON_REQ else 0)
-    /** 第 6 轮：本机发的不是变声输出（没在本机变声）、也不是代为变声（那个本来就回传）时，请对方回传监听流当耳返 */
-    private fun monWanted() = LinkMonitor.mode != LinkMonitor.MODE_OFF && !vcRemoteOn() && txSrcNow != "tap"
+    /**
+     * 第 6 轮：本机发的不是变声输出（没在本机变声）、也不是代为变声（那个本来就回传）时，请对方回传监听流当耳返。
+     * alpha.25：接收注入中（发送取真麦 tapmic）不请求：送进目标应用的是收到的那路，耳返直接放它（[onRxPcmFrom]），不要对方再回传一路
+     */
+    private fun monWanted() = LinkMonitor.mode != LinkMonitor.MODE_OFF && !vcReqNow && txSrcNow != "tap" && txSrcNow != "tapmic"
     @Volatile private var txSrcNow = ""
 
     /** 「接收」开关变化时同步到正在发送的连接（重发 CAPS） */
@@ -653,13 +650,6 @@ object LinkHub {
     /** 用户手动开始发送（点设备、点已保存设备或手填地址） */
     fun startSend(host: String, port: Int, label: String, code: String = "", devId: String = "") {
         userStoppedTx = false
-        // phone15：已有一条「自动连接」的发送（接收注入期间处于暂停）→ 用户手动点了发送 = 明确要双向，直接放开这一条，不另起连接
-        if (txRun && !txManual) {
-            txManual = true
-            L.i("传音：用户手动点发送 → 当前自动连接的发送改为手动（接收注入时将双向：取真麦，会开本机麦）")
-            upd { it.copy(txHold = false) }
-            return
-        }
         launchTx(listOf(TxTarget(host.trim(), port, label, code.filter(Char::isDigit), devId)), auto = false)
     }
 
@@ -673,22 +663,21 @@ object LinkHub {
             if (first.host.isEmpty()) { upd { it.copy(txStatus = tr("请先选择设备或输入对方 IP"), txError = true) }; return }
             val p = proto
             if (p == PROTO_MM && first.code.length != 6) { upd { it.copy(txStatus = tr("请输入接收端显示的 6 位配对码"), txError = true) }; return }
-            txRun = true; micYield = false; txManual = !auto
-            upd { it.copy(txHold = false, biDir = false, txOn = true, txConnected = false, txPhase = 1, txError = false, txTarget = first.label.ifEmpty { "${first.host}:${first.port}" },
+            txRun = true; micYield = false
+            if (!auto) setTxWanted(true)
+            upd { it.copy(biDir = false, txOn = true, txConnected = false, txPhase = 1, txError = false, txTarget = first.label.ifEmpty { "${first.host}:${first.port}" },
                 txStatus = tr("正在连接 {0}…", first.label.ifEmpty { "${first.host}:${first.port}" }), txPackets = 0, txKbps = 0, txRtt = -1, txPeerLoss = -1f, txPeerLatency = -1, txTransport = "") }
             serviceSync()
             txThread = Thread({ txSupervisor(c, cands, p, auto) }, "link-tx").apply { start() }
         }
     }
 
-    /** 当前发送是不是用户手动发起的（点设备 / 扫码 / 手填，或自动连接后用户又手动点了发送）；自动连接发起的为 false */
-    @Volatile private var txManual = false
     /** 当前「接收」会话对端的设备 ID（自有协议握手后才有；没有接收会话为空） */
     @Volatile private var rxPeerId = ""
-    private fun sameDev(a: String, b: String) = a.isNotEmpty() && b.isNotEmpty() && (a.startsWith(b) || b.startsWith(a))
 
     fun stopSend() {
         userStoppedTx = true
+        setTxWanted(false)
         txRun = false
         client?.close(tr("已停止"))
         txThread?.interrupt()
@@ -752,9 +741,10 @@ object LinkHub {
             L.e("传音：发送", t)
         } finally {
             client?.close(endMsg); client = null
-            txRun = false; micYield = false; txManual = false
+            txRun = false; micYield = false
+            vcReqNow = false; vcReqBlocked = null
             L.i("传音：发送结束（$endMsg）")
-            upd { it.copy(txHold = false, biDir = false, txOn = false, txConnected = false, txPhase = 0, txError = err, txStatus = endMsg, vcPeer = "", vcPeerMissing = false) }
+            upd { it.copy(vcRemote = false, biDir = false, txOn = false, txConnected = false, txPhase = 0, txError = err, txStatus = endMsg, vcPeer = "", vcPeerMissing = false) }
             serviceSync()
         }
     }
@@ -801,13 +791,17 @@ object LinkHub {
         var retry = false
         var why = ""
         try {
+            // alpha.25：代为变声自动请求——本机「接收」开着、mDNS 里对方广播了「为对方变声」时连接一开始就带上 CAP_VC_REQ；握手后按对方 CAPS 再定（见发送循环）
+            vcReqBlocked = null
+            vcReqNow = p == PROTO_MM && rxInj && vcAutoOn() && targetCaps(t) and MmLink.CAP_VC_NODE != 0
+            if (vcReqNow) L.i("传音：代为变声 「${t.label}」在 mDNS 里广播了「为对方变声」，本机「接收」开着 → 连接时请求代为变声")
             val cl: LinkTx = try {
                 if (p == PROTO_MM) {
                     val ses = MmLinkClient.connect(host, port, mmCfg(txIntent()), code, tcpOnly, object : MmSessionListener {
                         // 同一条会话双向：本机「接收」开着时，对端在这条连接上发来的音频按接收处理
                         override fun onPcm(s: MmSession, pcm: ShortArray) {
                             // 代为变声：回传的是本机说话的变声结果 → 打点记「收到」、当耳返（以前只注入不耳返，远程时听不到自己）
-                            if (s.peerCaps?.vcNode == true && vcRemoteOn()) {
+                            if (s.peerCaps?.vcNode == true && vcReqNow) {
                                 val now = System.currentTimeMillis()
                                 vcTiming.onRx(s.rxPos, now)
                                 LinkMonitor.remote(pcm, LinkMonitor.SRC_VC, vcTiming.currentMs(now), s.jitterMs, !s.rxViaUdp)
@@ -843,47 +837,44 @@ object LinkHub {
             var shortReads = 0L
             var txDropped = 0L
             var lastUiTick = 0L
-            var vcMissSince = 0L
             while (txRun && !cl.closed) {
                 // 音源（2.1.1-alpha.13 明确）：
                 //  - 传音接收正在注入（shell 的输出是对方的声音）→ 取 shell 录到的真麦（tapmic），绝不取注入前输出，否则会把收到的声音发回去形成回环；
                 //  - 自己的变声在运行 → 取注入前输出（tap，对方听到的就是变声后的声音）；
                 //  - 都没开 → App 自己录原始麦克风（mic）。
                 val rxLive = linkRxActive
-                // 第 5 轮：请对方代为变声 → 发的必须是原声（真麦），回传的变声结果走接收注入；对方没声明「为对方变声」时不发（免得原声被当成普通传音注入）
-                val vcReq = p == PROTO_MM && vcRemoteOn()
+                // 第 5 轮：请对方代为变声 → 发的必须是原声（真麦），回传的变声结果走接收注入。
+                // alpha.25：不再是用户选的模式，而是自动：本机「接收」开着 + 对方开着「为对方变声」（握手后看 CAPS，之前看 mDNS）才请求；
+                // 对方撤掉「为对方变声」（关了 / 忙 / 推理失败）→ 这条连接不再请求，改为普通发送（原 round8 的「3 秒后切回发送变声」）
                 val mses = (cl as? MmTx)?.s
+                if (p == PROTO_MM && mses != null) {
+                    val pc = mses.peerCaps
+                    val v = mses.peerVc?.takeIf { System.currentTimeMillis() - mses.peerVcMs < 6000 }
+                    // 握手后 3 s 宽限：节点的 CAPS 可能先不带「为对方变声」、随后补发（onSession → updateIntent），宽限内不判定
+                    val grace = System.currentTimeMillis() - connectedAt < 3000
+                    if (vcReqNow && vcReqBlocked !== mses && pc != null && ((!pc.vcNode && !grace) || v?.state == MmVcStat.BUSY || v?.state == MmVcStat.FAILED)) {
+                        vcReqBlocked = mses
+                        val nm = mses.peerName.ifEmpty { t.label }
+                        val note = if (v?.state == MmVcStat.FAILED) tr("「{0}」推理启动失败，已改为普通发送（不再请求代为变声）", nm)
+                            else tr("「{0}」没开「为对方变声」或正忙，已改为普通发送（不再请求代为变声）", nm)
+                        L.w("传音：代为变声 对方不再提供（平台=${mses.peerPlatform} caps=${pc.flags} 状态=${v?.state}）→ 这条连接不再请求：$note")
+                        upd { it.copy(modeNote = note) }
+                    }
+                    val want = rxInj && vcAutoOn() && vcReqBlocked !== mses && when {
+                        pc == null -> targetCaps(t) and MmLink.CAP_VC_NODE != 0
+                        !pc.vcNode && grace && vcReqNow -> true
+                        else -> pc.vcNode
+                    }
+                    if (want != vcReqNow) {
+                        vcReqNow = want
+                        if (want) upd { it.copy(modeNote = "") }
+                        L.i(if (want) "传音：代为变声 「${mses.peerName}」开着「为对方变声」，本机「接收」开着 → 请求代为变声（发原声，回传注入）" else "传音：代为变声 停止请求（${if (!rxInj) "本机关了接收" else if (!vcAutoOn()) "关了「自动请对方变声」" else "对方不提供"}），改为普通发送")
+                        syncTxIntent()
+                    }
+                }
+                val vcReq = p == PROTO_MM && vcReqNow
+                if (vcReq != _state.value.vcRemote) upd { it.copy(vcRemote = vcReq, vcPeer = if (vcReq) it.vcPeer else "", vcPeerMissing = false) }
                 if (vcReq) {
-                    val missing = mses?.peerCaps?.vcNode != true
-                    // round8：握手后对方不支持代为变声（电脑版 / 不是 Android，或 3 s 内 CAPS 里一直没有「为对方变声」）→ 自动切回「发送变声」并说明原因。协议不变
-                    if (missing && mses != null && mses.peerCaps != null) {
-                        if (vcMissSince == 0L) vcMissSince = System.currentTimeMillis()
-                        val notPhone = mses.peerPlatform != "android"
-                        if (notPhone || System.currentTimeMillis() - vcMissSince >= 3000) {
-                            vcMissSince = 0L
-                            val nm = mses.peerName.ifEmpty { t.label }
-                            val why = if (notPhone) tr("「{0}」是电脑或不支持代为变声的设备", nm) else tr("「{0}」没开「为对方变声」或版本过旧", nm)
-                            val note = tr("{0}，已自动切回「发送变声」", why)
-                            L.w("传音：代为变声 对方不支持（平台=${mses.peerPlatform} caps=${mses.peerCaps?.flags}）→ 自动切回发送变声：$note")
-                            setMode(MODE_SEND, note)
-                            syncTxIntent()
-                            upd { it.copy(vcPeerMissing = false, vcPeer = "") }
-                            continue
-                        }
-                    } else vcMissSince = 0L
-                    if (missing != _state.value.vcPeerMissing) {
-                        upd { it.copy(vcPeerMissing = missing) }
-                        L.i(if (missing) "传音：代为变声 对方「${mses?.peerName ?: t.label}」没开「为对方变声」（或版本过旧），暂不发原声" else "传音：代为变声 对方已开「为对方变声」，开始发原声")
-                    }
-                    if (missing) {
-                        mses?.txHook = null
-                        rec?.let { runCatching { it.stop() }; it.release(); micBtRestore() }; rec = null
-                        if (src == "tap" || src == "tapmic") { MicInjector.linkTap(false); MicInjector.linkTapMic(false); tapOn = false }
-                        src = ""
-                        Thread.sleep(50)
-                        vcStatTick(mses, now0 = System.currentTimeMillis())
-                        continue
-                    }
                     if (mses != null && mses.txHook == null) {
                         // 第 6 轮：端到端打点（约每 200 ms 一个）+ 把本机的声纹门限参数交给节点（节点在推理前用它过滤旁人）
                         vcTiming.reset()
@@ -895,13 +886,12 @@ object LinkHub {
                     vcStatTick(mses, System.currentTimeMillis())
                 } else {
                     if (mses?.txHook != null) mses.txHook = null
-                    if (_state.value.vcPeerMissing) upd { it.copy(vcPeerMissing = false, vcPeer = "") }
                 }
                 if (src != txSrcNow) { txSrcNow = src; LinkMonitor.shellActive(src == "tap"); syncTxIntent() }
-                // phone15：接收注入中、而这条发送是自动连接发起的 → 暂停（hold）：不取真麦、不开 App 麦，只发空帧保活（同一连接双向的回传还要靠这条连接）
-                val hold = rxLive && !txManual && !vcReq
-                val want = when { hold -> "hold"; vcReq && MicInjector.liveOn -> "tapmic"; rxLive && MicInjector.liveOn -> "tapmic"; MicInjector.liveOn && !rxLive -> "tap"; else -> "" }
-                val bi = rxLive && !hold && src == "tapmic"
+                // 音源：接收注入中 / 请对方代为变声 → 注入服务录到的真麦（tapmic，防回环）；本机在变声 → 变声后（tap）；都没有 → App 录原麦。
+                // alpha.25：去掉 phone15 的「自动连接的发送在接收注入时暂停」（hold），与 alpha.17 一样直接双向
+                val want = when { vcReq && MicInjector.liveOn -> "tapmic"; rxLive && MicInjector.liveOn -> "tapmic"; MicInjector.liveOn && !rxLive -> "tap"; else -> "" }
+                val bi = rxLive && src == "tapmic"
                 if (bi != _state.value.biDir) upd { it.copy(biDir = bi) }
                 if (want != lastWant) { lastWant = want; tapMiss = 0 }
                 if (want.isNotEmpty() && src != want && tapMiss == 0) {
@@ -916,21 +906,6 @@ object LinkHub {
                     } else if (++tapMiss == 1) L.w("传音：注入服务不支持取点（版本不一致？），改用原始麦克风")
                 }
                 if (want != src && (src == "tap" || src == "tapmic")) { MicInjector.linkTap(false); MicInjector.linkTapMic(false); tapOn = false; src = "" }
-                if (want == "hold") {
-                    if (src != "hold") {
-                        rec?.let { runCatching { it.stop() }; it.release(); micBtRestore() }; rec = null
-                        src = "hold"
-                        upd { it.copy(txHold = true, txSource = tr("已暂停：正在接收注入，自动连接不开本机麦（手动点发送可改为双向）")) }
-                        L.i("传音：发送暂停（接收注入中，这条发送是自动连接发起的：不开本机麦，避免系统静音目标 App；用户手动点发送才双向）")
-                    }
-                    cl.send(buf, 0, 0)
-                    Thread.sleep(20)
-                    continue
-                } else if (src == "hold") {
-                    src = ""
-                    upd { it.copy(txHold = false) }
-                    L.i("传音：发送恢复（${if (rxLive) "用户手动点了发送，改为双向" else "接收注入已结束"}）")
-                }
                 if (src == "tap" || src == "tapmic") {
                     val p = MicInjector.linkPull(SR / 2)
                     if (p == null) { src = ""; tapOn = false; continue }
@@ -1071,8 +1046,8 @@ object LinkHub {
     /** [user] = 用户手动打开（记住「想接收」，下次打开 App 自动恢复）；自动连接调用时为 false */
     fun startReceive(user: Boolean = true) {
         val c = app ?: return
-        if (rxRun) return
         if (user) { setRxWanted(true); rxRetryGen++ }
+        if (rxRun) { if (user) { reAdvertise(); syncTxIntent(); upd { it.copy(rxStatus = if (it.rxPeer != null) tr("已连接 {0}，等待音频…", it.rxPeer) else tr("等待发送端连接…")) } }; return }
         val p = proto
         val port = if (p == PROTO_MM) MmLink.DEFAULT_PORT else MicYou.DEFAULT_PORT
         val srv: LinkRx = try {
@@ -1099,6 +1074,7 @@ object LinkHub {
             scheduleRxRetry()
             return
         }
+        if (!rxInj) L.i("传音：只开监听（为对方变声），收到的普通音频不注入")
         server = srv; rxRun = true; rxProto = p
         shizukuMode = MicInjector.shizukuGranted()
         val addrs = MmNet.localAddrs()
@@ -1114,11 +1090,11 @@ object LinkHub {
 
     /** 端口打开失败且「想接收」+ 自动连接开着：5、10、20、30 秒退避重试 */
     private fun scheduleRxRetry() {
-        if (!autoOn() || !rxWanted()) return
+        if (!autoOn() || !listenWanted()) return
         val g = ++rxRetryGen
         Thread({
             var i = 0
-            while (g == rxRetryGen && !rxRun && autoOn() && rxWanted() && i < 20) {
+            while (g == rxRetryGen && !rxRun && autoOn() && listenWanted() && i < 20) {
                 val w = intArrayOf(5, 10, 20, 30)[minOf(i, 3)]; i++
                 L.i("传音：自动连接 接收端口打开失败，${w}s 后重试（第 $i 次）")
                 try { Thread.sleep(w * 1000L) } catch (_: InterruptedException) { return@Thread }
@@ -1143,7 +1119,7 @@ object LinkHub {
     fun stopReceive(user: Boolean = true) {
         if (user) { setRxWanted(false); rxRetryGen++ }
         if (!rxRun) return
-        rxRun = false; rxPeerId = ""
+        rxRun = false; rxPeerId = ""; rxIgnoreLogged = false
         stopVcNode(tr("接收已关闭"))
         unregisterNsd()
         server?.stop(); server = null
@@ -1166,7 +1142,8 @@ object LinkHub {
                 setAttribute("v", MmLink.VERSION.toString()); setAttribute("plat", "android")
                 setAttribute("id", deviceId().copyOf(4).joinToString("") { "%02x".format(it) })
                 // round7：广播能力位（接收 + 是否开着「为对方变声」），发送端按模式过滤设备列表；旧版发送端忽略这个键
-                setAttribute("caps", (MmLink.CAP_RECV or (if (vcNodeOn()) MmLink.CAP_VC_NODE else 0)).toString())
+                // alpha.25：「接收」关、只开「为对方变声」时不广播 CAP_RECV（发送端据此知道这台只帮变声、不注入）
+                setAttribute("caps", ((if (rxInj) MmLink.CAP_RECV else 0) or (if (vcNodeOn()) MmLink.CAP_VC_NODE else 0)).toString())
             }
         }
         val l = object : NsdManager.RegistrationListener {
@@ -1214,9 +1191,11 @@ object LinkHub {
     private fun onRxPcmFrom(pcm: ShortArray, src: Any) {
         // 推理节点：请求方发来的是原声，交给本机推理后在同一会话回传，不注入 / 不外放
         vcNode?.let { n -> if (src === n.ses) { val t = System.currentTimeMillis(); n.eng.feed(pcm, n.ses.rxPos); n.timing.onIn(n.ses.rxPos, t); n.lastInMs = t; n.inFrames++; return } }
+        // alpha.25：只开「为对方变声」（接收关）时，帮别人变声但不注入 / 外放别人的声音
+        if (!rxInj) { if (src is MmSession && !rxIgnoreLogged) { rxIgnoreLogged = true; L.i("传音：收到「${src.peerName}」的音频，但本机「接收」关着（只开了为对方变声），不注入") }; return }
         // 第 6 轮：发送方请求了监听流（它本机没有变声结果可听）→ 把收到的声音低码率回传给它当耳返
         if (src is MmSession && src.peerWantsMonitor && pcm.size == MmLink.FRAME) src.sendMonitor(pcm, src.rxPos - MmLink.FRAME)
-        // 对方请求的是「代为变声」（发来的是原声）但本机节点没在跑（加载失败 / 忙）：原声不注入、不外放
+        // 对方请求的是「代为变声」（发来的是原声）但本机节点没在跑（加载失败 / 关了）：原声不注入、不外放
         if (src is MmSession && src.peerCaps?.vcReq == true) return
         if (!rxRun) return
         val now = System.currentTimeMillis()
@@ -1236,7 +1215,7 @@ object LinkHub {
         val voiceChangerBusy = shizukuMode && MicInjector.liveOn && !injected && !injectStarting && !linkRxActive
         if (shizukuMode && !voiceChangerBusy) {
             if (rxSpeakerFallback) { rxSpeakerFallback = false; stopPlayback() }
-            if (injected && MicInjector.liveOn) { pushInject(pcm); return }
+            if (injected && MicInjector.liveOn) { pushInject(pcm); earback(pcm, src); return }
             if (!injected && !injectStarting && now - injectFailMs > 5000) {
                 injectStarting = true
                 main.post { injectStarting = false; startInject() }   // 绑定 Shizuku 服务等要在主线程
@@ -1250,6 +1229,19 @@ object LinkHub {
             if (playThread == null) startPlayback()
             playBuf.write(pcm)
         }
+    }
+
+    @Volatile private var rxIgnoreLogged = false
+
+    /**
+     * alpha.25 耳返规则：耳返 = 最终送进目标应用的那路。接收注入时放收到并注入的这路（例如电脑上第三方变声软件处理后传回的声音），
+     * 而不是本机的变声 / 原声。代为变声回传的那路已在发送连接的 onPcm 里按 SRC_VC（带打点延迟）喂过，这里不重复。
+     */
+    private fun earback(pcm: ShortArray, src: Any) {
+        if (LinkMonitor.mode == LinkMonitor.MODE_OFF) return
+        val ms = src as? MmSession
+        if (ms != null && vcReqNow && ms.peerCaps?.vcNode == true && (client as? MmTx)?.s === ms) return
+        LinkMonitor.remote(pcm, LinkMonitor.SRC_RX, ms?.rttMs?.takeIf { it >= 0 }?.let { it / 2 + 10 } ?: -1, ms?.jitterMs ?: 0f, ms?.let { !it.rxViaUdp } ?: false)
     }
 
     /**
@@ -1446,62 +1438,83 @@ object LinkHub {
     @Volatile private var vcNode: VcNode? = null
 
     fun vcNodeOn() = prefs()?.getBoolean("link_vc_node", false) ?: false
-    fun vcRemoteOn() = prefs()?.getBoolean("link_vc_req", false) ?: false
+    /** alpha.25：「自动请对方变声」（高级，默认开）：本机「接收」开着时，连上开着「为对方变声」的设备就自动请它代为变声 */
+    fun vcAutoOn() = prefs()?.getBoolean("link_vc_auto", true) ?: true
+    fun setVcAuto(on: Boolean) {
+        prefs()?.edit()?.putBoolean("link_vc_auto", on)?.apply()
+        upd { it.copy(vcAuto = on) }
+        L.i("传音：自动请对方变声 ${if (on) "开" else "关"}")
+    }
+    /** 当前发送连接是否在请求代为变声（发送线程维护；txIntent 用） */
+    @Volatile private var vcReqNow = false
+    /** 这条会话上对方撤掉过「为对方变声」（忙 / 失败 / 关了）：本会话不再请求，免得来回切 */
+    @Volatile private var vcReqBlocked: MmSession? = null
+    /** 发送目标在 mDNS 里广播的能力位（按设备 ID 前缀认；没搜到 = 0） */
+    private fun targetCaps(t: TxTarget): Int = _state.value.devices.firstOrNull { it.proto == PROTO_MM && it.id.isNotEmpty() && t.id.isNotEmpty() && t.id.startsWith(it.id) }?.caps?.takeIf { it >= 0 }
+        ?: _state.value.devices.firstOrNull { it.proto == PROTO_MM && it.host == t.host && it.port == t.port }?.caps?.takeIf { it >= 0 } ?: 0
     private fun nodeIntent(s: MmSession) = MmLink.CAP_RECV or MmLink.CAP_VC_NODE or (if (s.peerCaps?.vcReq == true) MmLink.CAP_SEND else 0)
 
-    // ================================================================= 传音模式（round7，四选一）
+    // ================================================================= 传音开关（alpha.25：恢复 alpha.17 的「发送」「接收」两张卡，去掉 round7 的四选一模式层）
 
-    const val MODE_SEND = 0
-    const val MODE_RECV = 1
-    const val MODE_VC_REQ = 2
-    const val MODE_VC_NODE = 3
-
-    /** 读模式；旧版没有 link_mode 时按旧开关迁移一次：为对方变声 → 3，请对方代为变声 → 2，上次开着接收 → 1，否则 0 */
-    private fun loadMode(): Int {
-        val sp = prefs() ?: return MODE_SEND
-        if (sp.contains("link_mode")) return sp.getInt("link_mode", MODE_SEND).coerceIn(0, 3)
-        val m = when {
-            sp.getBoolean("link_vc_node", false) -> MODE_VC_NODE
-            sp.getBoolean("link_vc_req", false) -> MODE_VC_REQ
-            sp.getBoolean("link_rx_want", false) -> MODE_RECV
-            else -> MODE_SEND
-        }
-        // 迁移后只保留与模式相符的开关（单选）
-        sp.edit().putInt("link_mode", m).putBoolean("link_vc_node", m == MODE_VC_NODE).putBoolean("link_vc_req", m == MODE_VC_REQ).apply()
-        L.i("传音：模式迁移 → ${modeName(m)}")
-        return m
-    }
-    fun modeName(m: Int) = listOf("发送变声", "接收注入", "请对方代为变声", "为对方变声").getOrElse(m) { "?" }
+    /** alpha.19–24 的模式编号，只用于迁移旧设置与回写（降级到旧版时有合理模式） */
+    private const val MODE_SEND = 0
+    private const val MODE_RECV = 1
+    private const val MODE_VC_REQ = 2
+    private const val MODE_VC_NODE = 3
+    private const val LAYOUT = 25
 
     /**
-     * 选模式（单选）：自动打开对应通道、关掉不属于这个模式的。
-     *  - 发送变声：关接收；可直接点设备发送（自动连接开着时连已保存设备）
-     *  - 接收注入：停发送，开接收
-     *  - 请对方代为变声：开「请对方代为变声」+ 接收（注入回传）+ 发送（连已保存的手机）
-     *  - 为对方变声：停发送，开「为对方变声」+ 接收
+     * 迁移一次旧设置（prefs link_layout < 25）：
+     *  - alpha.19–24（有 link_mode）：发送变声 → 发送；接收注入 → 接收；请对方代为变声 → 发送 + 接收（代为变声改为自动请求）；为对方变声 → 只开「为对方变声」、接收关；
+     *  - alpha.18 及更早（没有 link_mode）：保留 link_rx_want / link_vc_node，旧的「请对方代为变声」开关 → 接收也开。
      */
-    fun setMode(m0: Int, note: String = "") {
-        val m = m0.coerceIn(0, 3)
-        val old = _state.value.mode
-        prefs()?.edit()?.putInt("link_mode", m)?.apply()
-        upd { it.copy(mode = m, modeNote = note) }
-        if (old != m) L.i("传音：模式 ${modeName(old)} → ${modeName(m)}")
-        if (m != MODE_VC_NODE && vcNodeOn()) setVcNode(false)
-        if (m != MODE_VC_REQ && vcRemoteOn()) setVcRemote(false)
-        when (m) {
-            MODE_SEND -> { if (rxRun || rxWanted()) stopReceive(user = true) }
-            MODE_RECV -> { if (txRun) stopSend(); startReceive(user = true) }
-            MODE_VC_REQ -> { if (!vcRemoteOn()) setVcRemote(true); vcAutoRx = false; if (!rxRun) startReceive(user = true) else setRxWanted(true) }
-            MODE_VC_NODE -> { if (txRun) stopSend(); if (!vcNodeOn()) setVcNode(true); startReceive(user = true) }
+    private fun migrateLayout() {
+        val sp = prefs() ?: return
+        if (sp.getInt("link_layout", 0) >= LAYOUT) return
+        var tx = true; var rx = sp.getBoolean("link_rx_want", false); var node = sp.getBoolean("link_vc_node", false)
+        val from: String
+        if (sp.contains("link_mode")) {
+            val m = sp.getInt("link_mode", MODE_SEND).coerceIn(0, 3)
+            from = listOf("发送变声", "接收注入", "请对方代为变声", "为对方变声")[m]
+            when (m) {
+                MODE_SEND -> { tx = true; rx = false; node = false }
+                MODE_RECV -> { tx = false; rx = true; node = false }
+                MODE_VC_REQ -> { tx = true; rx = true; node = false }
+                else -> { tx = false; rx = false; node = true }
+            }
+        } else {
+            from = "旧开关（rx=$rx node=$node req=${sp.getBoolean("link_vc_req", false)}）"
+            if (sp.getBoolean("link_vc_req", false)) rx = true
         }
-        if ((m == MODE_SEND || m == MODE_VC_REQ) && !txRun) { userStoppedTx = false; lastKickMs = 0; autoKick("选择模式") }
+        sp.edit().putBoolean("link_tx_want", tx).putBoolean("link_rx_want", rx).putBoolean("link_vc_node", node).putInt("link_layout", LAYOUT).apply()
+        L.i("传音：设置迁移 $from → 发送${if (tx) "开" else "关"} · 接收${if (rx) "开" else "关"} · 为对方变声${if (node) "开" else "关"}")
+        writeLegacy()
     }
 
-    /** 发送页设备列表按模式过滤：代为变声只列手机，且对方广播了能力位时要开着「为对方变声」；其他模式要求能接收 */
-    fun deviceFits(d: LinkDevice, mode: Int = _state.value.mode): Boolean = when (mode) {
-        MODE_VC_REQ -> d.proto == PROTO_MM && d.phone && (d.caps < 0 || d.caps and MmLink.CAP_VC_NODE != 0)
-        else -> d.caps < 0 || d.caps and MmLink.CAP_RECV != 0
+    /** 回写 alpha.19–24 认识的 link_mode / link_vc_req / link_vc_node，降级到旧版时有合理模式（新版自己不再读 link_mode） */
+    private fun writeLegacy() {
+        val sp = prefs() ?: return
+        val rx = sp.getBoolean("link_rx_want", false); val node = sp.getBoolean("link_vc_node", false); val tx = sp.getBoolean("link_tx_want", true)
+        val m = when { node && !rx -> MODE_VC_NODE; rx -> MODE_RECV; else -> MODE_SEND }
+        if (sp.getInt("link_mode", -1) != m || sp.getBoolean("link_vc_req", true)) sp.edit().putInt("link_mode", m).putBoolean("link_vc_req", false).apply()
+        if (tx && rx) { /* 旧版没有「同时收发」：回写为接收注入（旧版打开后只接收） */ }
     }
+
+    /** 「接收」开关（界面）：开 = 打开监听并把收到的声音注入 / 外放；关 = 不再注入（「为对方变声」开着时监听端继续运行） */
+    fun setReceive(on: Boolean) {
+        if (on) { startReceive(user = true); return }
+        setRxWanted(false); rxRetryGen++
+        if (!rxRun) return
+        if (vcNodeOn()) {
+            stopInject(tr("接收已关闭")); stopPlayback()
+            upd { it.copy(rxInjecting = false, rxPlayback = false, rxStatus = "") }
+            L.i("传音：接收关（「为对方变声」开着，监听端继续运行，只是不再注入收到的声音）")
+            reAdvertise(); syncTxIntent()
+        } else stopReceive(user = true)
+    }
+
+    /** 发送页设备列表：能接收或能「为对方变声」的设备（mDNS 能力位；没广播的旧版 / 电脑版都列） */
+    fun deviceFits(d: LinkDevice): Boolean = d.caps < 0 || d.caps and (MmLink.CAP_RECV or MmLink.CAP_VC_NODE) != 0
 
     /** 「为对方变声」开关变了而接收开着：重新广播 mDNS，让发送端看到最新能力位 */
     private fun reAdvertise() {
@@ -1513,23 +1526,18 @@ object LinkHub {
     /** 强机：「为对方变声」开关。开着时连到本机「接收」的设备若请求代为变声，就用本机当前音色推理后回传 */
     fun setVcNode(on: Boolean) {
         prefs()?.edit()?.putBoolean("link_vc_node", on)?.apply()
+        writeLegacy()
         upd { it.copy(vcNode = on, vcNodeLine = if (on) it.vcNodeLine else "", vcServing = if (on) it.vcServing else "") }
-        L.i("传音：为对方变声 ${if (on) "开" else "关"}")
+        L.i("传音：为对方变声 ${if (on) "开" else "关"}${if (on && MicInjector.liveOn) "（本机也在变声：两路推理会抢算力）" else ""}")
+        // alpha.25：「为对方变声」移到高级区、与「接收」独立：开它只打开监听端（不注入别人的声音）
+        if (on && !rxRun) { startReceive(user = false); return }
         val s = (server as? MmRx)?.c
         if (on) { if (s != null && !s.closed) { s.updateIntent(nodeIntent(s)); if (s.peerCaps?.vcReq == true) startVcNode(s) } }
-        else { stopVcNode(tr("已关闭为对方变声")); if (s != null && !s.closed) s.updateIntent(MmLink.CAP_RECV) }
+        else {
+            stopVcNode(tr("已关闭为对方变声")); if (s != null && !s.closed) s.updateIntent(MmLink.CAP_RECV)
+            if (!rxWanted() && rxRun) { stopReceive(user = false); return }
+        }
         reAdvertise()
-    }
-
-    /** 弱机：「请对方代为变声」开关。需要同一条连接回传 → 自动打开本机「接收」（注入管线复用接收的） */
-    @Volatile private var vcAutoRx = false
-    fun setVcRemote(on: Boolean) {
-        prefs()?.edit()?.putBoolean("link_vc_req", on)?.apply()
-        upd { it.copy(vcRemote = on, vcPeer = "", vcPeerMissing = false) }
-        L.i("传音：请对方代为变声 ${if (on) "开" else "关"}")
-        if (on && !rxRun && proto == PROTO_MM) { vcAutoRx = true; startReceive(user = false) }
-        else if (!on && vcAutoRx) { vcAutoRx = false; if (!rxWanted()) stopReceive(user = false) }
-        syncTxIntent()
     }
 
     private fun onRxCaps(s: MmSession, c: MmCaps) {
@@ -1542,13 +1550,8 @@ object LinkHub {
         if (vcNode?.ses === s) return
         stopVcNode(tr("换了请求方"))
         val (cpu, temp, th) = sysLoad()
-        if (MicInjector.liveOn && !linkRxActive) {
-            s.sendVc(MmVcStat(MmVcStat.BUSY, cpu, temp, 0, 0, "", th))
-            upd { it.copy(vcServing = s.peerName, vcNodeLine = tr("本机正在变声：先停止本机变声，才能为对方变声")) }
-            s.updateIntent(MmLink.CAP_RECV)   // 撤掉 CAP_VC_NODE：请求方据此停发原声
-            L.w("传音：为对方变声 拒绝「${s.peerName}」：本机实时变声在运行（推理只能二选一）")
-            return
-        }
+        // alpha.25：本机也在变声时不再拒绝（用户决定「提示、不禁止」）：两路推理同时跑会抢算力，界面高级区有提示
+        if (MicInjector.liveOn && !linkRxActive) L.w("传音：为对方变声 本机实时变声也在运行：两路推理同时跑，可能卡顿（只提示，不拒绝）")
         val eng = runCatching { vcEngineFactory?.invoke() }.getOrNull()
         if (eng == null) {
             s.sendVc(MmVcStat(MmVcStat.FAILED, cpu, temp, 0, 0, "", th))
@@ -1700,7 +1703,7 @@ object LinkHub {
     /** 发送侧每秒：加密状态、端到端、耳返 */
     private fun txUiTick(m: MmSession?, now: Long) {
         if (m == null) return
-        val vc = vcRemoteOn() && m.peerCaps?.vcNode == true
+        val vc = vcReqNow && m.peerCaps?.vcNode == true
         val (e2e, src) = when {
             vc -> vcTiming.currentMs(now).let { if (it >= 0) (it + 10 + _state.value.rxBufMs) to tr("代为变声实测") else -1 to "" }
             m.monLatencyMs >= 0 && now - m.lastAudioMs < 3000 -> m.monLatencyMs / 2 + 10 to tr("监听流往返 / 2")

@@ -13,10 +13,14 @@ import com.taocrypt.micmask.tr
  *  - 传音发送、本机没变声：请接收方回传一路低码率监听流（CAP_MON_REQ / CAP_MON，[SRC_MON]），听到的是对方实际收到的声音；
  *  - 上面两种都没有（对方旧版 / 电脑没开 / 断了）：「本地原声耳返」兜底（[SRC_RAW]，界面明确写「原声」）；
  *  - 本机自己在变声（发送取的是变声输出）：注入服务原有耳返在工作（[SRC_SHELL]），这里不出声。
+ *  - alpha.25 规则「耳返 = 最终送进目标应用的那路」：接收注入时放收到并注入的那路（[SRC_RX]，例如电脑第三方变声软件传回的声音），
+ *    不放本机变声 / 原声（注入期间注入服务的耳返已关，发送取的是真麦）。
  * App 进程里一条低延迟 AudioTrack（媒体流），缓冲只盖网络抖动（30–100 ms，随抖动自适应），不额外加大延迟。
  */
 object LinkMonitor {
     const val SRC_NONE = 0; const val SRC_VC = 1; const val SRC_MON = 2; const val SRC_RAW = 3; const val SRC_SHELL = 4
+    /** alpha.25：接收注入中收到并注入目标应用的那路（耳返 = 最终送进目标应用的声音，例如电脑第三方变声软件传回的） */
+    const val SRC_RX = 5
     /** 模式：0 关；1 自动（远端回传优先，没有时本地原声）；2 只听远端回传 */
     const val MODE_OFF = 0; const val MODE_AUTO = 1; const val MODE_REMOTE = 2
 
@@ -36,6 +40,7 @@ object LinkMonitor {
         SRC_MON -> tr("远端回传（对方收到的声音）")
         SRC_RAW -> tr("本地原声（不是变声后的声音）")
         SRC_SHELL -> tr("本机变声（注入服务耳返）")
+        SRC_RX -> tr("接收注入（送进目标应用的声音）")
         else -> tr("无")
     }
 
