@@ -670,8 +670,8 @@ object MicInjector {
             shell("rm -f " + names.joinToString(" ") { "/data/local/tmp/micmask-models/$it" } + " && echo ok").trim()
         }.getOrNull() else null
         L.i("清除换源记录：注入进程=${viaSvc ?: "未连接/旧版"} shell=${viaShell ?: "不可用"}")
-        return if (viaSvc != null || viaShell?.endsWith("ok") == true || privMode) tr("已清除换源记录，下次变声重新判定")
-            else tr("没有 Shizuku / Root 授权，无法清除换源记录")
+        return if (viaSvc != null || viaShell?.endsWith("ok") == true || privMode) tr("已重置换源，下次变声重新判定")
+            else tr("没有 Shizuku / Root 授权，无法重置换源")
     }
 
     /** 设置「停止注入」：当前的先让它自清理退出，再清掉所有注入进程（含卡死的） */
@@ -831,7 +831,7 @@ object MicInjector {
                         // round11（alpha.23）：tr("蓝牙耳机麦没有声音，正在重建") tr("蓝牙耳机麦没有声音（系统没建立通话链路），已改用手机麦")
                         // round9（alpha.21）：tr("此机系统录音机在本机开麦时会被系统静音，请用传音（电脑发送变声、手机只接收注入）") tr("此应用在本机开麦时会被系统静音（换录音方式无效），请用传音（电脑发送变声、手机只接收注入）")
                         (if (sinkNow == "shm") zygModuleMismatch?.let { "\n⚠ $it" } ?: "" else "") +
-                        (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + if (it.startsWith(InjectorService.ZYG_HINT_PREFIX)) tr("{0} 在录音但没有接入进程内供音：需重启这些应用（设置›进程内供音目标应用 可一键重启）", it.removePrefix(InjectorService.ZYG_HINT_PREFIX)) else tr(it) + (if (it.contains("请用传音")) tr("（若是误判，如换了耳机 / 升级了系统：设置›其他›清除换源记录）") else "") } ?: "") +
+                        (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + if (it.startsWith(InjectorService.ZYG_HINT_PREFIX)) tr("{0} 在录音但没有接入进程内供音：需重启这些应用（设置›进程内供音目标应用 可一键重启）", it.removePrefix(InjectorService.ZYG_HINT_PREFIX)) else tr(it) + (if (it.contains("请用传音")) tr("（若是误判，如换了耳机 / 升级了系统：设置›其他›重置换源）") else "") } ?: "") +
                         // shell 侧 note 原文（2.1.1-alpha.6，供 i18n_check）：tr("注入通道不再取声音（可能被游戏或系统接管），正在重建") tr("声纹聚焦：本机性能不足，已降级")
                         (kv["note"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + tr(it) } ?: "")) }
                     Thread.sleep(300)

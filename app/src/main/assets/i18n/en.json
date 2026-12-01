@@ -1619,8 +1619,8 @@
   "{0} 在录音但没有接入进程内供音：需重启这些应用（设置›进程内供音目标应用 可一键重启）": "{0} is recording but not connected to the in-process feed: restart these apps (Settings › In-process feed target apps can restart them in one tap)",
   "· 远程连接：在传音页最下方（默认收起）。两台设备不在同一网络时，打开后下载插件并登录同一个 Tailscale 账号，再从列表里选对方。": "\u00b7 Remote connection: at the bottom of the Link page (collapsed by default). When the two devices are not on the same network, turn it on, download the plugin, sign in to the same Tailscale account, then pick the other device from the list.",
   "或在发送端点「扫码」扫这个二维码：自动填好本机地址和配对码，连上后记住本机": "Or tap \"Scan\" on the sender and scan this QR code: it fills in this device's address and the pairing code, and remembers this device once connected",
-  "清除换源记录": "Clear recording-source records",
-  "换了耳机、升级系统或换了用法后，某个应用仍提示「被系统静音」「请用传音」，或通话开麦用不了通话录音方式时点这里，下次变声重新判定": "Tap here if, after changing headsets, updating the system or changing how you use it, an app still shows \"muted by the system\" / \"use Link\", or calls can't use the call recording source. It's re-detected next time you start voice changing",
+  "重置换源": "Reset sources",
+  "某个应用一直没声音时点这里重试": "Tap if one app stays silent",
   "已打包 {0}": "Packed {0}",
   "标题用作导出文件名（留空用时间命名）；问题描述会写进压缩包里的 report.txt。日志不含录音。": "The title is used as the export file name (empty = named by time); the description is saved as report.txt in the archive. Logs contain no recordings.",
   "标题（可选）": "Title (optional)",
@@ -1635,7 +1635,9 @@
   "需要登录 Tailscale：点「在浏览器中登录」": "Tailscale sign-in needed: tap \"Log in in browser\"",
   "正在连接控制服务器（{0}）…": "Connecting to the control server ({0})…",
   "取不到插件清单：GitHub 直连不通，镜像结果不足以确认（{0} 个镜像有响应）": "Couldn't get the plugin manifest: GitHub is unreachable and mirror results aren't enough to confirm it ({0} mirrors responded)",
-  "已清除换源记录，下次变声重新判定": "Recording-source records cleared; they'll be re-detected next time",
-  "没有 Shizuku / Root 授权，无法清除换源记录": "No Shizuku / Root permission; can't clear the recording-source records",
-  "（若是误判，如换了耳机 / 升级了系统：设置›其他›清除换源记录）": " (If this is wrong, e.g. after changing headsets or updating the system: Settings › Other › Clear recording-source records)"
+  "已重置换源，下次变声重新判定": "Sources reset; they'll be re-detected next time",
+  "没有 Shizuku / Root 授权，无法重置换源": "No Shizuku / Root permission; can't reset sources",
+  "（若是误判，如换了耳机 / 升级了系统：设置›其他›重置换源）": " (If this is wrong, e.g. after changing headsets or updating the system: Settings › Other › Reset sources)",
+  "清掉本机记住的换源结果（哪些应用换录音方式无效、通话录音方式会被抢占），下次变声重新判定。确定重置？": "Clears what this phone has learned about recording sources (which apps no source helps, and whether the call source gets taken over); it's re-detected next time you start voice changing. Reset?",
+  "重置": "Reset"
 }
