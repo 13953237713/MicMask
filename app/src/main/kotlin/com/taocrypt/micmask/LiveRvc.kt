@@ -376,7 +376,14 @@ class LiveRvc(private val open0: (String) -> Any?) {
 
     /** force=true：忽略缓存重新测速（「性能测试」按钮） */
     fun load(onLog: (String) -> Unit, force: Boolean = false) {
+        // round8 P1-b：上次运行里自动降过档 → 这次新会话恢复测速选的档位（注入进程复用引擎时以前会一直沿用降档后的合成器）
+        if (netG != null && !force && autoShifted) {
+            autoShifted = false
+            L.i("live 新会话：上次运行自动降档到 $curName 只在那次有效，按测速结果重新加载合成器与声码器")
+            runCatching { voc?.close() }; voc = null; runCatching { netG?.close() }; netG = null
+        }
         if (netG != null && !force) return
+        autoShifted = false
         if (force) { runCatching { voc?.close() }; voc = null; runCatching { netG?.close() }; netG = null; runCatching { pickCache?.delete() } }
         if (pinBig) CpuPin.pinSelf("加载前")
         effThreads()
@@ -558,6 +565,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile private var shifting = false
     @Volatile private var startT = 0L
     @Volatile private var noB50Logged = false
+    /** round8：本次运行自动降过档（新会话 load 时恢复） */
+    @Volatile private var autoShifted = false
 
     /** 丢块或 shell 输出断流时调用 */
     fun noteTrouble(src: String) {
@@ -630,6 +639,26 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 }
                 // 当前在用 NEON 声码器：给新档位也准备一份（首次拆分约 1–3 s，在本后台线程里做）
                 val nv = if (voc != null) runCatching { buildVoc(open(b.first), b.second) }.onFailure { L.e("live 降档后声码器准备失败，用 ORT 整图", it) }.getOrNull() else null
+                // round8 P1-b：原来用 NPU 声码器（新档位只能 NEON / ORT 整图）→ 先测速，新档位更慢（负载更高或超过新块长 60%）就不降
+                val curVoc = voc
+                if (curVoc?.kind == "NPU") {
+                    val newBlock = (bestLen - XF_FR) * 10
+                    val ph = FloatArray(T * embOf(b.second)) { (Math.random().toFloat() - 0.5f) }; val pi = LongArray(T) { 120 }; val pf = FloatArray(T) { 300f }
+                    val ms = runCatching {
+                        val one = { if (nv != null) runSplit(nv, ph, pi, pf, rec = false) else runOrt(b.second, ph, pi, pf) }
+                        one(); val t = System.nanoTime(); repeat(2) { one() }; (System.nanoTime() - t) / 2_000_000
+                    }.getOrElse { L.e("live 降档测速失败", it); -1L }
+                    val curBlock = BLOCK * 10
+                    val curMs = maxOf(lastSynMs, 1L)
+                    val newLoad = ms.toDouble() / newBlock; val curLoad = curMs.toDouble() / curBlock
+                    if (ms < 0 || ms > newBlock * 0.6 || newLoad >= curLoad) {
+                        L.w("live 不降档：当前 NPU 声码器 合成 ${curMs}ms/块长 ${curBlock}ms（负载 ${"%.0f".format(curLoad * 100)}%），" +
+                            "${b.first} 用 ${nv?.kind ?: "ORT 整图"} 测速 ${ms}ms/块长 ${newBlock}ms（负载 ${"%.0f".format(newLoad * 100)}%）更慢")
+                        runCatching { nv?.close() }; runCatching { b.second.close() }
+                        shifting = false; return@Thread
+                    }
+                    L.i("live 降档测速：${b.first} ${nv?.kind ?: "ORT 整图"} ${ms}ms/块长 ${newBlock}ms，比当前 NPU（${curMs}ms/${curBlock}ms）负载低，降档")
+                }
                 synExec.execute {
                     val old = netG; val oldVoc = voc
                     netG = b.second; voc = nv
@@ -639,7 +668,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
                     LEN = newLen; curName = b.first
                     runCatching { oldVoc?.close() }
                     runCatching { old?.close() }
-                    benchSummary = "省电档(自动)：每步 ${BLOCK * 10}ms" + (if (voc != null) " · NEON 声码器" else "")
+                    benchSummary = "省电档(自动)：每步 ${BLOCK * 10}ms" + (if (voc != null) " · ${voc?.kind} 声码器" else "")
+                    autoShifted = true
                     L.i("live 已自动降档到 ${b.first}，每步 ${BLOCK * 10}ms（本次运行有效，下次开始仍按测速结果）")
                     onConfig?.invoke(BLOCK * 10)
                     shifting = false
@@ -1044,7 +1074,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
                         if (denoiseOut) runCatching { System.arraycopy(tgOut.process(y), 0, y, 0, y.size) }.onFailure { L.e("输出降噪失败", it); denoiseOut = false }
                         applyGain(y, if (vpLow) attenGain else 1f)
                         lastSynMs = (System.nanoTime() - t1) / 1_000_000
-                        val vocTag = if (usedVoc && voc != null) "(前半${lastPreMs}+NEON声码器${lastDecMs})" else ""
+                        // round8 P2：块日志写实际用的声码器（NPU / NEON），以前一律写 NEON
+                        val vocTag = voc?.takeIf { usedVoc }?.let { "(前半${lastPreMs}+${it.kind}声码器${lastDecMs})" } ?: ""
                         val t2 = System.nanoTime()
                         emit(y)
                         val t3 = System.nanoTime()

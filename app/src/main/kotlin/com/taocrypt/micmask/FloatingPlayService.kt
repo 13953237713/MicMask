@@ -90,8 +90,9 @@ class FloatingPlayService : Service() {
         }
 
         /** 是否已授予悬浮窗权限（未授予时 startForegroundService 会被系统静默拒绝） */
-        fun canDraw(ctx: Context): Boolean =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.canDrawOverlays(ctx)
+        // round8：canDrawOverlays + appops 兜底 + 主线程时 addView 试探，每次检查写日志（HyperOS 已允许仍提示要权限）
+        fun canDraw(ctx: Context, why: String = "悬浮窗"): Boolean =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) com.taocrypt.micmask.link.OverlayPerm.granted(ctx, why)
             else true
     }
 

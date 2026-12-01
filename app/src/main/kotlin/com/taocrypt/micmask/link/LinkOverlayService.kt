@@ -51,7 +51,8 @@ object LinkOverlayService {
         val c = ctx.applicationContext
         main.post {
             val st = LinkHub.state.value
-            val want = st.overlay && (st.txOn || st.rxOn) && Settings.canDrawOverlays(c)
+            // round8：权限判断改用 OverlayPerm（canDrawOverlays + appops + addView 试探，HyperOS 上 canDrawOverlays 可能是旧值），每次检查写日志
+            val want = st.overlay && (st.txOn || st.rxOn) && (view != null || OverlayPerm.granted(c, "性能悬浮窗显示"))
             if (want && view == null) show(c) else if (!want && view != null) hide()
         }
     }
@@ -158,7 +159,8 @@ object LinkOverlayService {
                 else -> false
             }
         }
-        runCatching { wm.addView(v, p) }.onFailure { L.w("传音：性能悬浮窗显示失败：${it.message}"); return }
+        runCatching { wm.addView(v, p) }.onFailure { L.w("传音：性能悬浮窗显示失败（addView ${it.javaClass.simpleName}：${it.message}；canDrawOverlays=${Settings.canDrawOverlays(c)} appops=${OverlayPerm.appOps(c)}）"); return }
+        L.i("传音：性能悬浮窗已显示（addView 成功）")
         view = v; text = tv; lp = p
         // 宽度随内容（完整 / 精简）变化：拖过的按比例重新夹在屏内；没拖过的 gravity 居中自动保持
         v.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or2, _ ->

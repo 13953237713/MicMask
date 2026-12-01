@@ -1608,5 +1608,9 @@
   "对方没选「为对方变声」模式或版本过旧：暂不发送原声": "The other phone has not selected \"Change voice for others\" or is too old: raw voice is not sent yet",
   "连接一台选了「为对方变声」模式的手机，回传的变声声音会注入本机目标应用": "Connect to a phone in \"Change voice for others\" mode; the voice it sends back is injected into the target apps on this phone",
   "正在查找选了「为对方变声」模式的手机…": "Looking for phones in \"Change voice for others\" mode…",
-  "屏幕顶部状态栏下方一个小胶囊：端到端延迟、抖动 / 缓冲、丢包、码率、对方推理耗时、CPU。单击切换完整 / 精简，长按后拖动": "A small pill just below the status bar: end-to-end latency, jitter / buffer, loss, bitrate, peer inference time, CPU. Tap to switch full / compact; long-press, then drag to move"
+  "屏幕顶部状态栏下方一个小胶囊：端到端延迟、抖动 / 缓冲、丢包、码率、对方推理耗时、CPU。单击切换完整 / 精简，长按后拖动": "A small pill just below the status bar: end-to-end latency, jitter / buffer, loss, bitrate, peer inference time, CPU. Tap to switch full / compact; long-press, then drag to move",
+  "{0}，已自动切回「发送变声」": "{0}; switched back to \"Send voice\" automatically",
+  "「{0}」是电脑或不支持代为变声的设备": "\"{0}\" is a PC or a device that can't change voice for you",
+  "「{0}」没开「为对方变声」或版本过旧": "\"{0}\" hasn't turned on \"Change voice for others\" or is too old",
+  "仍未检测到悬浮窗权限：请在系统设置里允许 MicMask「显示在其他应用上层」": "Overlay permission still not detected: allow MicMask to \"Display over other apps\" in system settings"
 }

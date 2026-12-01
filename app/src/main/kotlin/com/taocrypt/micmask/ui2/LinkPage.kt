@@ -146,6 +146,8 @@ private fun LinkModeCard() {
                 }
             }
         }
+        if (ls.modeNote.isNotEmpty()) Text(ls.modeNote, fontSize = 13.sp, color = MiuixTheme.colorScheme.error,
+            modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 10.dp))
     }
 }
 
@@ -606,10 +608,26 @@ private fun LinkAdvanced() {
                     onSelectedIndexChange = { LinkHub.setMonMode(it) })
             }
             val ctxA = LocalContext.current
+            // round8：从系统授权页回来（ON_RESUME）时重新检查，已允许就直接打开，不用再点一次
+            var overlayPending by remember { mutableStateOf(false) }
+            val lifeOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+            androidx.compose.runtime.DisposableEffect(lifeOwner) {
+                val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+                    if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME && overlayPending) {
+                        overlayPending = false
+                        if (com.taocrypt.micmask.link.OverlayPerm.granted(ctxA, "从授权页返回")) { LinkHub.setOverlay(true); com.taocrypt.micmask.link.LinkOverlayService.sync(ctxA) }
+                        else toast(ctxA, tr("仍未检测到悬浮窗权限：请在系统设置里允许 MicMask「显示在其他应用上层」"))
+                    }
+                }
+                lifeOwner.lifecycle.addObserver(obs)
+                onDispose { lifeOwner.lifecycle.removeObserver(obs) }
+            }
             SwitchPreference(checked = ls.overlay, onCheckedChange = { on ->
-                if (on && !android.provider.Settings.canDrawOverlays(ctxA)) {
+                if (on && !com.taocrypt.micmask.link.OverlayPerm.granted(ctxA, "打开性能悬浮窗")) {
                     toast(ctxA, tr("请允许 MicMask 显示在其他应用上层，然后再打开"))
+                    overlayPending = true
                     runCatching { ctxA.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:" + ctxA.packageName)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                        .onFailure { com.taocrypt.micmask.L.w("打开悬浮窗授权页失败：${it.message}") }
                 } else { LinkHub.setOverlay(on); com.taocrypt.micmask.link.LinkOverlayService.sync(ctxA) }
             }, title = tr("性能悬浮窗"), summary = tr("屏幕顶部状态栏下方一个小胶囊：端到端延迟、抖动 / 缓冲、丢包、码率、对方推理耗时、CPU。单击切换完整 / 精简，长按后拖动"))
             ArrowPreference(title = tr("使用说明"), summary = tr("电脑端、USB、跨网络（EasyTier / Tailscale）"), onClick = { help = true })

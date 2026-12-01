@@ -88,6 +88,8 @@ data class LinkState(
     val vcPeer: String = "",
     /** 弱机：对方没开「为对方变声」或版本过旧，暂不发原声 */
     val vcPeerMissing: Boolean = false,
+    /** round8：模式被自动切换时的一句原因（例如代为变声连上了不支持的设备 → 切回发送变声）；空 = 没有。用户再选模式时清掉 */
+    val modeNote: String = "",
     /** 强机：为对方变声开关 */
     val vcNode: Boolean = false,
     /** 强机：正在为谁变声（空 = 没有请求方） */
@@ -411,7 +413,10 @@ object LinkHub {
             L.i("传音：自动连接 mDNS 发现「${sv.label}」，它正在向本机发送音频 → 不自动反向发送（只有手动点发送才双向）")
             return
         }
-        if (autoOn() && !txRun && !userStoppedTx && (_state.value.mode == MODE_SEND || (_state.value.mode == MODE_VC_REQ && sv.phone)) && System.currentTimeMillis() < autoWindowUntil && sv.isTarget && sv.proto == proto && (proto != PROTO_MM || sv.code.length == 6)) {
+        // round8：代为变声模式下 mDNS 发现的设备也要能当推理节点（是手机、广播了「为对方变声」或没广播能力位），不连不支持的
+        if (_state.value.mode == MODE_VC_REQ && sv.phone && !deviceFits(d, MODE_VC_REQ) && autoOn() && !txRun && System.currentTimeMillis() < autoWindowUntil)
+            L.i("传音：自动连接 跳过「${sv.label}」：它没开「为对方变声」（mDNS caps=${d.caps}），代为变声模式不连")
+        if (autoOn() && !txRun && !userStoppedTx && (_state.value.mode == MODE_SEND || (_state.value.mode == MODE_VC_REQ && sv.phone && deviceFits(d, MODE_VC_REQ))) && System.currentTimeMillis() < autoWindowUntil && sv.isTarget && sv.proto == proto && (proto != PROTO_MM || sv.code.length == 6)) {
             L.i("传音：自动连接 mDNS 发现已配对设备「${sv.label}」→ 连接 ${d.host}:${d.port}")
             launchTx(listOf(TxTarget(d.host, d.port, sv.label, sv.code, sv.id)), auto = true)
         }
@@ -838,6 +843,7 @@ object LinkHub {
             var shortReads = 0L
             var txDropped = 0L
             var lastUiTick = 0L
+            var vcMissSince = 0L
             while (txRun && !cl.closed) {
                 // 音源（2.1.1-alpha.13 明确）：
                 //  - 传音接收正在注入（shell 的输出是对方的声音）→ 取 shell 录到的真麦（tapmic），绝不取注入前输出，否则会把收到的声音发回去形成回环；
@@ -849,6 +855,22 @@ object LinkHub {
                 val mses = (cl as? MmTx)?.s
                 if (vcReq) {
                     val missing = mses?.peerCaps?.vcNode != true
+                    // round8：握手后对方不支持代为变声（电脑版 / 不是 Android，或 3 s 内 CAPS 里一直没有「为对方变声」）→ 自动切回「发送变声」并说明原因。协议不变
+                    if (missing && mses != null && mses.peerCaps != null) {
+                        if (vcMissSince == 0L) vcMissSince = System.currentTimeMillis()
+                        val notPhone = mses.peerPlatform != "android"
+                        if (notPhone || System.currentTimeMillis() - vcMissSince >= 3000) {
+                            vcMissSince = 0L
+                            val nm = mses.peerName.ifEmpty { t.label }
+                            val why = if (notPhone) tr("「{0}」是电脑或不支持代为变声的设备", nm) else tr("「{0}」没开「为对方变声」或版本过旧", nm)
+                            val note = tr("{0}，已自动切回「发送变声」", why)
+                            L.w("传音：代为变声 对方不支持（平台=${mses.peerPlatform} caps=${mses.peerCaps?.flags}）→ 自动切回发送变声：$note")
+                            setMode(MODE_SEND, note)
+                            syncTxIntent()
+                            upd { it.copy(vcPeerMissing = false, vcPeer = "") }
+                            continue
+                        }
+                    } else vcMissSince = 0L
                     if (missing != _state.value.vcPeerMissing) {
                         upd { it.copy(vcPeerMissing = missing) }
                         L.i(if (missing) "传音：代为变声 对方「${mses?.peerName ?: t.label}」没开「为对方变声」（或版本过旧），暂不发原声" else "传音：代为变声 对方已开「为对方变声」，开始发原声")
@@ -1458,11 +1480,11 @@ object LinkHub {
      *  - 请对方代为变声：开「请对方代为变声」+ 接收（注入回传）+ 发送（连已保存的手机）
      *  - 为对方变声：停发送，开「为对方变声」+ 接收
      */
-    fun setMode(m0: Int) {
+    fun setMode(m0: Int, note: String = "") {
         val m = m0.coerceIn(0, 3)
         val old = _state.value.mode
         prefs()?.edit()?.putInt("link_mode", m)?.apply()
-        upd { it.copy(mode = m) }
+        upd { it.copy(mode = m, modeNote = note) }
         if (old != m) L.i("传音：模式 ${modeName(old)} → ${modeName(m)}")
         if (m != MODE_VC_NODE && vcNodeOn()) setVcNode(false)
         if (m != MODE_VC_REQ && vcRemoteOn()) setVcRemote(false)
