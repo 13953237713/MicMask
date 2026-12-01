@@ -942,10 +942,42 @@ class InjectorService : Binder {
     /** 换到低增益录音源（9 / 6）时开自动增益（vivo V2329A 实测源 9 峰值 -57~-76 dB、源 6 -59~-64 dB，低于 AI 静音门限） */
     private fun agcFor(src: Int, refDb: Float) {
         if (src != 9 && src != 6) return
-        val g0 = if (src == 6) 20f else 12f
-        agc.start(refDb, g0)
-        slog('I', "自动增益：开（换到录音源 $src），目标语音峰值 ${"%.0f".format(agc.targetDb)}dB，初始 +${"%.0f".format(g0)}dB（上限 +30 dB）")
+        // round9（alpha.21）：源 9 初始 +12 → +20 dB；目标峰值至少 -36 dB（源 7 正常说话 -34~-37 dB）。
+        // alpha.20 抖音 D2：目标取自换源前的低电平历史（约 -45 dB），增益只到 +2~+5 dB，输入 -59~-63 dB 压在 AI 静音门限 -60 dB 上被跳过
+        val g0 = 20f
+        val ref = maxOf(refDb, AGC_MIN_TARGET_DB)
+        agc.start(ref, g0)
+        slog('I', "自动增益：开（换到录音源 $src），目标语音峰值 ${"%.0f".format(agc.targetDb)}dB（参考 ${"%.0f".format(refDb)}dB，下限 ${"%.0f".format(AGC_MIN_TARGET_DB)}dB），初始 +${"%.0f".format(g0)}dB（上限 +30 dB）")
     }
+    private val AGC_MIN_TARGET_DB = -36f
+    // ---- round9（alpha.21，vivo）：已知「本机开麦时一定被系统静音」的目标应用，不再换源
+    /** vivo 系统录音机：V2329A（OriginOS，Android 14）实测本机任何录音源 / 无障碍组合下都被静音，只有本机不开麦时正常（rec2-triage） */
+    private val VIVO_SYS_RECORDER = "com.android.bbksoundrecorder"
+    /** 「全部无效」落盘：每行「包名 系统指纹」，只认本机当前 Build.FINGERPRINT（系统升级后重新判定） */
+    private val tsFailFile get() = java.io.File(MODEL_DIR, "tgt_silence_fail.txt")
+    private val tsFailPkgs: MutableSet<String> by lazy {
+        java.util.Collections.synchronizedSet(HashSet<String>().apply {
+            runCatching { if (tsFailFile.isFile) tsFailFile.readLines().forEach { l -> val a = l.trim().split(' '); if (a.size >= 2 && a[1] == Build.FINGERPRINT) add(a[0]) } }
+        })
+    }
+    private fun silenceHopeless(pkg: String): Boolean = vivoDev && pkg.isNotEmpty() && (pkg == VIVO_SYS_RECORDER || pkg in tsFailPkgs)
+    private fun tsFailSave(pkgs: Collection<String>, why: String) {
+        val add = pkgs.filter { it.isNotEmpty() && it != VIVO_SYS_RECORDER && it !in tsFailPkgs }
+        if (add.isEmpty()) return
+        tsFailPkgs += add
+        runCatching { tsFailFile.writeText(tsFailPkgs.sorted().joinToString("") { "$it ${Build.FINGERPRINT}\n" }) }
+            .onFailure { slog('W', "换源：记录「全部无效」应用失败：${describe(it)}") }
+        slog('I', "换源：记住 ${add.joinToString(",")} 在本机（${Build.FINGERPRINT}）开麦时换源全部无效（$why），以后它被静音时不再换源，提示用传音")
+    }
+    private fun tsFailForget(pkg: String, why: String) {
+        if (pkg !in tsFailPkgs) return
+        tsFailPkgs -= pkg
+        runCatching { tsFailFile.writeText(tsFailPkgs.sorted().joinToString("") { "$it ${Build.FINGERPRINT}\n" }) }
+        slog('I', "换源：$pkg 本机开麦时已不再被静音（$why），从「全部无效」记录里移除")
+    }
+    /** 目标 uid → 包名（先看录音会话，再问 PackageManager） */
+    private fun pkgOfUid(u: Int): String = recordingTargets().firstOrNull { it.first == u }?.second?.takeIf { it.isNotEmpty() }
+        ?: runCatching { shellCtx?.packageManager?.getNameForUid(u)?.substringBefore(':') }.getOrNull().orEmpty()
     /** 音频模式名（日志用） */
     private fun modeName(m: Int): String = when (m) { 0 -> "0 普通"; 1 -> "1 响铃"; 2 -> "2 电话"; 3 -> "3 网络通话"; 4 -> "4 通话录音"; 5 -> "5 通话转录"; -9 -> "?"; else -> "$m" }
     /** 本机这路录音现在是否被系统静音 */
@@ -1632,6 +1664,9 @@ class InjectorService : Binder {
     @Volatile private var recPath = ""
     /** 麦克风健康提示（空=正常）：没收到数据 / 纯静音 / 被系统静音；App 状态行显示 */
     @Volatile private var micHint = ""
+    /** round9 界面提示原文（MicInjector 状态行 tr，见 en.json） */
+    private val HINT_SYS_REC = "此机系统录音机在本机开麦时会被系统静音，请用传音（电脑发送变声、手机只接收注入）"
+    private val HINT_HOPELESS = "此应用在本机开麦时会被系统静音（换录音方式无效），请用传音（电脑发送变声、手机只接收注入）"
     @Volatile private var lastReadNs = 0L
     @Volatile private var curRec: android.media.AudioRecord? = null
     @Volatile private var mixObj: Any? = null
@@ -2278,10 +2313,12 @@ class InjectorService : Binder {
             // round8（vivo，非通话）：目标被静音先走 2.1.0 的做法（无障碍 uid + 源 6，3 s 电平比改前低 15 dB 以上就退回），
             // 这一步失效后才进 alpha.18 的换源方案表。legacyOn = 正在 2.1.0 判定窗口；legacyDone = 本轮已走过
             var legacyOn = false; var legacyDone = false; var legacyPrev = -1
-            // vivo 方案顺序：先试和目标常用 src 1 不同的源（9、6），src 1 两个方案放最后（src 1 会和录音机 / 抖音共用输入）
-            val tsOrder = if (vivoDev) intArrayOf(2, 1, 0, 3) else intArrayOf(0, 1, 2, 3)
+            // vivo 方案顺序：只试和目标常用 src 1 不同的源（9、6）。round9（alpha.21）去掉两个 src 1 方案：
+            // src 1 会和录音机 / 抖音共用输入，alpha.20 录音机方案表把本机留在源 1 → 抖音 D1 开头串道、被挪到真麦
+            val tsOrder = if (vivoDev) intArrayOf(2, 1) else intArrayOf(0, 1, 2, 3)
             var tsRef = -32f; var tsOrig = -1; var tsOwnPk = -200f; var tsZero = 0; var tsIdle = 0
             var ownDeadSec = 0; var ownDeadSwitches = 0; var tsAppRec = false
+            val tsFailOk = HashMap<String, Int>()
             val tsLearnFile = java.io.File(MODEL_DIR, "tgt_silence_plan.txt")
             var tsLearned = runCatching { tsLearnFile.readText().trim().substringBefore(' ').toInt() }.getOrDefault(-1).takeIf { it in tsPlans.indices } ?: -1
             agc.stop()
@@ -2303,15 +2340,33 @@ class InjectorService : Binder {
                 slog('W', "换源[$why]：方案「${tsNames[idx]}」录音源 $old → ${pl[0]}，无障碍=${pl[1] == 1}，改前语音峰值 ${"%.0f".format(tsRef)}dB；${swCtx(rec)}")
                 liveSource = pl[0]; tsPlan = idx; tsChk = 0; tsOwnPk = -200f; tsZero = 0; tsIdle = 0
                 a11yKicks = 0; a11yKickLastNs = System.nanoTime() - 1_000_000_000L
-                val g0 = if (pl[0] == android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION) 20f else 6f
-                agc.start(tsRef, g0)
+                val g0 = if (pl[0] == android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION || (vivoDev && pl[0] == android.media.MediaRecorder.AudioSource.UNPROCESSED)) 20f else 6f
+                agc.start(if (vivoDev && pl[0] != android.media.MediaRecorder.AudioSource.MIC) maxOf(tsRef, AGC_MIN_TARGET_DB) else tsRef, g0)
                 slog('I', "自动增益：开，目标语音峰值 ${"%.0f".format(agc.targetDb)}dB，初始 +${"%.0f".format(g0)}dB（上限 +30 dB，噪声门 = 底噪 + 10 dB 且 > -80 dB，门外最多 +6 dB）")
                 micHint = tsHints[idx]
                 return if (rebuildRec("目标被静音换方案", count = false)) 1 else -1
             }
+            /** round9 D1（vivo）：目标停录、方案无法判定 → 退回原录音源（原为源 7 则 avoidSrc()），撤掉无障碍登记。1 = 已重建，0 = 不用换，-1 = 重建失败 */
+            fun tsRevert(what: String): Int {
+                tsKeep(false); if (a11yOn) a11yBoost(false)
+                val orig = if (tsOrig >= 0) tsOrig else if (legacyPrev >= 0) legacyPrev else if (a11yPrevSrc >= 0) a11yPrevSrc else liveSource
+                val back = if (orig == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION) avoidSrc() else orig
+                slog('I', "换源：目标应用已停止录音，$what 无法判定，退回原录音源：$liveSource → $back（原录音源 $orig${if (back != orig) "，源 7 改用避开源 7 的源" else ""}），撤掉无障碍登记；${swCtx(rec)}")
+                tsPlan = -1; a11yPrevSrc = -1; legacyPrev = -1; tsOrig = -1
+                if (micHint.startsWith("目标被系统静音，已切换方案")) micHint = ""
+                if (back == 9 || back == 6) { if (back != liveSource || !agc.enabled) agcFor(back, tsRef) } else agc.stop()
+                if (back == liveSource) return 0
+                liveSource = back
+                return if (rebuildRec("方案无法判定，退回原录音源", count = false)) 1 else -1
+            }
             fun tsGiveUp(why: String): Int {
                 tsChk = -1
-                if (vivoDev) { tsGaveUpUids += silencedTargetUids(); tsGaveUpUids += recordingTargetUids() } else tsGaveUp = true
+                if (vivoDev) {
+                    val su = silencedTargetUids()
+                    tsGaveUpUids += su; tsGaveUpUids += recordingTargetUids()
+                    // round9：「全部无效」时仍被静音的应用按包名 + 系统版本落盘，下次被静音直接跳过 2.1.0 方式与方案表
+                    tsFailSave(su.map { pkgOfUid(it) }, why)
+                } else tsGaveUp = true
                 tsKeep(false); if (a11yOn) a11yBoost(false)
                 agc.stop()
                 var back = if (tsOrig >= 0) tsOrig else liveSource
@@ -2651,11 +2706,37 @@ class InjectorService : Binder {
                                 if (++tgIdleSec == 2 && (tsGaveUpUids.isNotEmpty() || legacyDone)) {
                                     slog('I', "换源：目标已全部停录，清除「全部无效」记录（uid ${tsGaveUpUids.joinToString(",")}），下次开麦重新判定")
                                     tsGaveUpUids.clear(); legacyDone = false
+                                    if (micHint == HINT_SYS_REC || micHint == HINT_HOPELESS) micHint = ""
                                     if (tsPlan < 0 && !a11yOn) tsTried.clear()
                                 }
                             } else tgIdleSec = 0
                         }
                         val silUids = if (vivoDev && ts) silencedTargetUids() else emptySet()
+                        // round9（alpha.21，vivo）：被静音的目标都是已知无解的应用（系统录音机 / 已记录「全部无效」）→ 不走 2.1.0 方式和方案表，
+                        // 本机保持当前录音源，只提示用传音（电脑发送变声、手机只接收注入，本机不开麦时录音机不被静音）
+                        if (vivoDev && silUids.isNotEmpty() && !tsGaveUpUids.containsAll(silUids)) {
+                            val sp = silUids.associateWith { pkgOfUid(it) }
+                            if (sp.values.all { silenceHopeless(it) }) {
+                                tsGaveUpUids += silUids
+                                val rec0 = sp.values.all { it == VIVO_SYS_RECORDER }
+                                slog('W', "目标应用被系统静音${recDetail()}：${sp.entries.joinToString(",") { "${it.value}(uid ${it.key})" }} ${if (rec0) "是 vivo 系统录音机" else "已记录为换源全部无效"}，本机开麦时无法解除，跳过 2.1.0 方式与换源方案，保持录音源 $liveSource（无障碍=$a11yOn）；请用传音（电脑发送变声、手机只接收注入）")
+                                micHint = if (rec0) HINT_SYS_REC else HINT_HOPELESS
+                                tgtSilSec = 0
+                                if (tsChk >= 0) {
+                                    val r = tsGiveUp("被静音的是已知无解的应用")
+                                    micHint = if (rec0) HINT_SYS_REC else HINT_HOPELESS
+                                    if (r < 0) return
+                                    if (r > 0) continue
+                                }
+                            }
+                        }
+                        // round9：记录过「全部无效」的应用（系统录音机除外）在本机开麦时连续 3 s 没被静音 → 移出记录（系统更新 / 设置变了）
+                        if (vivoDev && tsAppNow && tsFailPkgs.isNotEmpty() && rec != null) {
+                            val nowSil = if (ts) silencedTargetUids() else emptySet()
+                            val ok = recordingTargets().filter { it.first !in nowSil && it.second in tsFailPkgs }.map { it.second }.toSet()
+                            tsFailOk.keys.retainAll(ok)
+                            for (pk in ok) { val n = (tsFailOk[pk] ?: 0) + 1; tsFailOk[pk] = n; if (n >= 3) { tsFailOk.remove(pk); tsFailForget(pk, "连续 3 s 目标静音=false") } }
+                        } else if (tsFailOk.isNotEmpty()) tsFailOk.clear()
                         val gaveUp = if (vivoDev) silUids.isNotEmpty() && tsGaveUpUids.containsAll(silUids) else tsGaveUp
                         // 我们没被静音、目标应用却被静音 2 s → 按方案表换源（alpha.18）；vivo 非通话先走 2.1.0 做法
                         if (!sil && !preOn && !gaveUp && tsChk < 0 && !(legacyOn && a11yChkSec in 0..3) && ts) {
@@ -2677,7 +2758,7 @@ class InjectorService : Binder {
                                     }
                                 }
                                 // vivo：新的被静音应用（不在「全部无效」记录里）重新判定，方案表从头来
-                                if (vivoDev && tsPlan < 0 && tsTried.size >= tsPlans.size) tsTried.clear()
+                                if (vivoDev && tsPlan < 0 && tsTried.containsAll(tsOrder.toList())) tsTried.clear()
                                 val r = tsNextPlan(if (tsPlan < 0) "目标被系统静音" else "方案「${tsNames[tsPlan]}」下目标又被静音")
                                 if (r < 0) return
                                 if (r > 0) continue
@@ -2686,7 +2767,16 @@ class InjectorService : Binder {
                         // 方案判定窗口：只在目标还在录音时计（目标停录了用户也不说话，电平和静音状态都没法判断）
                         if (tsChk >= 0) {
                             if (!tsAppNow) {
-                                if (++tsIdle >= 10) { slog('I', "换源：目标应用已停止录音，方案「${tsNames[tsPlan]}」无法判定，先保持"); tsChk = -1; tsIdle = 0 }
+                                if (++tsIdle >= 10) {
+                                    tsChk = -1; tsIdle = 0
+                                    if (vivoDev) {
+                                        // round9 D1（vivo）：无法判定不再保持方案的录音源（alpha.20 录音机停在源 1，紧接着抖音以源 1 开麦 → 串道、被挪到真麦）。
+                                        // 退回原录音源（原为源 7 则用避开源 7 的源），撤掉无障碍登记
+                                        val r = tsRevert("方案「${tsNames[tsPlan]}」")
+                                        if (r < 0) return
+                                        if (r > 0) continue
+                                    } else slog('I', "换源：目标应用已停止录音，方案「${tsNames[tsPlan]}」无法判定，先保持")
+                                }
                             } else {
                                 tsIdle = 0; tsChk++
                                 if (secPk > tsOwnPk) tsOwnPk = secPk
@@ -2730,7 +2820,13 @@ class InjectorService : Binder {
                         // round8（vivo 非通话）：2.1.0 方式的判定（v2.1.0 第 1186–1199 行原样）：改后 3 s 峰值比改前低 15 dB 以上或低于 -80 dB → 退回原录音源
                         if (legacyOn && a11yOn && tsPlan < 0 && a11yChkSec in 0..3) {
                             if (!tsAppNow) {
-                                if (++a11yIdle >= 10) { slog('I', "无障碍录音（2.1.0 方式）：目标应用已停止录音，无法判定，保持源 6"); a11yChkSec = -1; a11yIdle = 0; legacyOn = false }
+                                if (++a11yIdle >= 10) {
+                                    a11yChkSec = -1; a11yIdle = 0; legacyOn = false
+                                    // round9 D1（vivo）：同上，不再保持源 6 + 无障碍
+                                    val r = tsRevert("2.1.0 方式（源 6）")
+                                    if (r < 0) return
+                                    if (r > 0) continue
+                                }
                             } else {
                                 a11yIdle = 0
                                 if (a11yChkSec > 0) a11yPeak = maxOf(a11yPeak, secPk)

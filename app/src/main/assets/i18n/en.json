@@ -1612,5 +1612,7 @@
   "{0}，已自动切回「发送变声」": "{0}; switched back to \"Send voice\" automatically",
   "「{0}」是电脑或不支持代为变声的设备": "\"{0}\" is a PC or a device that can't change voice for you",
   "「{0}」没开「为对方变声」或版本过旧": "\"{0}\" hasn't turned on \"Change voice for others\" or is too old",
-  "仍未检测到悬浮窗权限：请在系统设置里允许 MicMask「显示在其他应用上层」": "Overlay permission still not detected: allow MicMask to \"Display over other apps\" in system settings"
+  "仍未检测到悬浮窗权限：请在系统设置里允许 MicMask「显示在其他应用上层」": "Overlay permission still not detected: allow MicMask to \"Display over other apps\" in system settings",
+  "此机系统录音机在本机开麦时会被系统静音，请用传音（电脑发送变声、手机只接收注入）": "This phone's system recorder is muted by the system while MicMask uses the mic; use Link instead (PC sends the changed voice, phone only receives and injects)",
+  "此应用在本机开麦时会被系统静音（换录音方式无效），请用传音（电脑发送变声、手机只接收注入）": "This app is muted by the system while MicMask uses the mic (switching recording methods doesn't help); use Link instead (PC sends the changed voice, phone only receives and injects)"
 }
