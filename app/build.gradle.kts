@@ -136,7 +136,7 @@ dependencies {
     // ONNX Runtime Android（带 QNN EP 的版本，只有 arm64-v8a）。
     // 高通 QNN 运行库（com.qualcomm.qti:qnn-runtime）不随 App 分发：其许可不允许单独分发，且与 GPL 合并分发有冲突；
     // 用户需要 NPU 时在 App 内同意许可后从官方 Maven 仓库按需下载（QnnPack.kt）。
-    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0") { exclude(group = "com.qualcomm.qti") }
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.29.0") { exclude(group = "com.qualcomm.qti") }
 
     // 软件回声消除（WebRTC AEC3，可选功能默认关）：Kotlin/JNI 绑定，钉死非滚动版本。
     // 注意 README 写的 cn.enaium.webrtc:webrtc-aec3-kmp 坐标不存在；AAR 带 4 个 ABI 的 .so，上面 abiFilters 只留 arm64-v8a，
