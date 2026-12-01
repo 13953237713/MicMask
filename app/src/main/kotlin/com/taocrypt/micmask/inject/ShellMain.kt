@@ -18,7 +18,8 @@ object ShellMain {
     fun main(args: Array<String>) {
         val pkg = args.getOrNull(0) ?: "com.taocrypt.micmask"
         println("ShellMain start uid=${android.os.Process.myUid()} pid=${android.os.Process.myPid()} pkg=$pkg")
-        Thread.setDefaultUncaughtExceptionHandler { _, e -> println("ShellMain 崩溃: $e"); e.printStackTrace(); System.out.flush(); System.exit(3) }
+        // exitstuck：崩溃 / App 死亡都先让服务注销注入、还原，再 SIGKILL（不用 System.exit：atexit / 静态析构可能卡在 ORT 线程池里，进程半死、注入还在）
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> println("ShellMain 崩溃: $e"); e.printStackTrace(); System.out.flush(); exitVia(svcRef, "注入进程崩溃：$e") }
         Runtime.getRuntime().addShutdownHook(Thread { println("ShellMain 退出"); System.out.flush() })
         Looper.prepareMainLooper()
         val at = Class.forName("android.app.ActivityThread")
@@ -30,14 +31,25 @@ object ShellMain {
         // 用包上下文的 ClassLoader 加载服务：它带 App 的原生库路径（ORT 的 .so），系统类路径没有
         val svc = ctx.classLoader.loadClass("com.taocrypt.micmask.inject.InjectorService")
             .getConstructor(Context::class.java).newInstance(ctx) as IBinder
+        svcRef = svc
         println("ShellMain loader=${ctx.classLoader}")
         println("ShellMain service ok，交 binder")
         val reply = sendBinder("$pkg.shellbinder", svc)
         val token = reply?.getBinder("token")
-        if (token == null) { println("ShellMain: App 没收下 binder，退出"); System.exit(2) }
-        token!!.linkToDeath({ println("ShellMain: App 进程没了，退出"); System.exit(0) }, 0)
+        if (token == null) { println("ShellMain: App 没收下 binder，退出"); System.out.flush(); exitVia(svc, "App 没收下 binder") }
+        token!!.linkToDeath({ println("ShellMain: App 进程没了，退出"); System.out.flush(); exitVia(svc, "App 进程没了（ShellMain 令牌 binder 死亡）") }, 0)
         println("ShellMain ready")
         Looper.loop()
+    }
+
+    @Volatile private var svcRef: IBinder? = null
+
+    /** 服务由包 ClassLoader 加载，和这里不是同一个类：反射调 guardExit（注销注入、还原、SIGKILL）；不行就直接 SIGKILL */
+    private fun exitVia(svc: IBinder?, why: String) {
+        if (svc != null) runCatching { svc.javaClass.getMethod("guardExit", String::class.java).invoke(svc, why) }
+            .onFailure { println("ShellMain guardExit 失败: $it") }
+        System.out.flush()
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     /** 以 shell 身份直接调 App 的 ContentProvider.call（IActivityManager.getContentProviderExternal） */

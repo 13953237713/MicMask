@@ -23,7 +23,9 @@ import java.net.NetworkInterface
 /** 局域网里发现的 MicYou 协议接收端：MicYou 电脑端，或开着「接收」的 MicMask 手机 */
 data class LinkDevice(val name: String, val host: String, val port: Int, val phone: Boolean, val proto: Int = LinkHub.PROTO_MICYOU,
     /** mDNS TXT 里的设备 ID 前缀（8 位十六进制，MicMask 自有协议才有） */
-    val id: String = "")
+    val id: String = "",
+    /** round7：mDNS TXT「caps」里的能力位（MmLink.CAP_*，只是发现用的元数据，线格式不变）；−1 = 对方没广播（旧版 / 电脑版） */
+    val caps: Int = -1)
 
 /**
  * 已保存设备：发送时连过的接收端（ROLE_TARGET），或连到本机「接收」的发送端（ROLE_SENDER）。
@@ -119,6 +121,8 @@ data class LinkState(
     val ips: List<String> = emptyList(),
     val devices: List<LinkDevice> = emptyList(),
     val discovering: Boolean = false,
+    /** round7 传音模式（四选一）：0 发送变声 1 接收注入 2 请对方代为变声 3 为对方变声 */
+    val mode: Int = 0,
 )
 
 /** 发送连接的统一外观：MicYou 兼容（MicYouClient）与 MicMask 自有（MmSession）各一个适配器 */
@@ -251,7 +255,8 @@ object LinkHub {
         upd { it.copy(name = deviceName(), proto = proto, code = if (proto == PROTO_MM) pairCode() else "", saved = loadSaved(), auto = autoOn(),
             vcRemote = prefs()?.getBoolean("link_vc_req", false) ?: false, vcNode = prefs()?.getBoolean("link_vc_node", false) ?: false,
             plainOn = plainOn(), monMode = monMode(), overlay = prefs()?.getBoolean("link_overlay", false) ?: false,
-            vcNodeDn = prefs()?.getInt("link_vc_dn", 0) ?: 0, vcNodeGate = prefs()?.getBoolean("link_vc_gate", true) ?: true, vcNodeVp = prefs()?.getBoolean("link_vc_vp", true) ?: true) }
+            vcNodeDn = prefs()?.getInt("link_vc_dn", 0) ?: 0, vcNodeGate = prefs()?.getBoolean("link_vc_gate", true) ?: true, vcNodeVp = prefs()?.getBoolean("link_vc_vp", true) ?: true,
+            mode = loadMode()) }
         LinkMonitor.mode = monMode()
         // 远程连接（Tailscale，实验，第 5 轮）：上次开着且插件已下载 → 后台启动节点
         runCatching { LinkTailscale.init(ctx) }.onFailure { L.w("传音：Tailscale 初始化失败：${it.message}") }
@@ -373,6 +378,8 @@ object LinkHub {
         if (app == null || !autoOn()) return
         if (rxWanted() && !rxRun) { L.i("传音：自动连接 恢复接收（$reason）"); startReceive(user = false) }
         if (txRun || userStoppedTx) return
+        // round7：「接收注入」「为对方变声」模式不自动发起发送（单选模式）
+        if (_state.value.mode == MODE_RECV || _state.value.mode == MODE_VC_NODE) return
         // phone15：正在接收某台设备（握手已成功）时，自动连接不顺带向它发送（发送会取真麦 → 开本机麦 → 并发录音仲裁静音目标 App）。
         // 只有用户手动点发送才双向
         val rxId = rxPeerId
@@ -388,6 +395,7 @@ object LinkHub {
 
     private fun savedTargets(): List<TxTarget> = _state.value.saved
         .filter { it.isTarget && it.proto == proto && it.host.isNotEmpty() && (proto != PROTO_MM || it.code.length == 6) }
+        .filter { _state.value.mode != MODE_VC_REQ || it.phone }   // round7：代为变声只连手机（电脑版不能当推理节点）
         .sortedByDescending { it.lastOk }.take(3)
         .map { TxTarget(it.host, it.port, it.label, it.code, it.id) }
 
@@ -403,7 +411,7 @@ object LinkHub {
             L.i("传音：自动连接 mDNS 发现「${sv.label}」，它正在向本机发送音频 → 不自动反向发送（只有手动点发送才双向）")
             return
         }
-        if (autoOn() && !txRun && !userStoppedTx && System.currentTimeMillis() < autoWindowUntil && sv.isTarget && sv.proto == proto && (proto != PROTO_MM || sv.code.length == 6)) {
+        if (autoOn() && !txRun && !userStoppedTx && (_state.value.mode == MODE_SEND || (_state.value.mode == MODE_VC_REQ && sv.phone)) && System.currentTimeMillis() < autoWindowUntil && sv.isTarget && sv.proto == proto && (proto != PROTO_MM || sv.code.length == 6)) {
             L.i("传音：自动连接 mDNS 发现已配对设备「${sv.label}」→ 连接 ${d.host}:${d.port}")
             launchTx(listOf(TxTarget(d.host, d.port, sv.label, sv.code, sv.id)), auto = true)
         }
@@ -545,7 +553,8 @@ object LinkHub {
                         val attr = { k: String -> runCatching { s.attributes[k]?.let { String(it) } }.getOrNull() }
                         val mm = s.serviceType?.contains("micmask") == true || attr("v") != null && attr("app") == "micmask" && attr("plat") != null
                         val phone = if (mm) attr("plat") != "windows" else (s.serviceName.startsWith("MicMask") || attr("app") == "micmask")
-                        val d = LinkDevice(s.serviceName, host, s.port, phone, if (mm) PROTO_MM else PROTO_MICYOU, if (mm) attr("id")?.lowercase()?.filter { it in "0123456789abcdef" } ?: "" else "")
+                        val d = LinkDevice(s.serviceName, host, s.port, phone, if (mm) PROTO_MM else PROTO_MICYOU, if (mm) attr("id")?.lowercase()?.filter { it in "0123456789abcdef" } ?: "" else "",
+                            if (mm) attr("caps")?.trim()?.toIntOrNull() ?: -1 else -1)
                         if (host !in localIps()) {
                             upd { st -> st.copy(devices = (st.devices.filterNot { it.name == d.name } + d).sortedBy { it.name }) }
                             runCatching { onDiscovered(d) }
@@ -846,7 +855,7 @@ object LinkHub {
                     }
                     if (missing) {
                         mses?.txHook = null
-                        rec?.let { runCatching { it.stop() }; it.release() }; rec = null
+                        rec?.let { runCatching { it.stop() }; it.release(); micBtRestore() }; rec = null
                         if (src == "tap" || src == "tapmic") { MicInjector.linkTap(false); MicInjector.linkTapMic(false); tapOn = false }
                         src = ""
                         Thread.sleep(50)
@@ -874,7 +883,7 @@ object LinkHub {
                 if (bi != _state.value.biDir) upd { it.copy(biDir = bi) }
                 if (want != lastWant) { lastWant = want; tapMiss = 0 }
                 if (want.isNotEmpty() && src != want && tapMiss == 0) {
-                    rec?.let { runCatching { it.stop() }; it.release() }; rec = null
+                    rec?.let { runCatching { it.stop() }; it.release(); micBtRestore() }; rec = null
                     val okSrc = MicInjector.linkTapMic(want == "tapmic")
                     tapOn = (okSrc || want == "tap") && MicInjector.linkTap(true)
                     if (tapOn) {
@@ -887,7 +896,7 @@ object LinkHub {
                 if (want != src && (src == "tap" || src == "tapmic")) { MicInjector.linkTap(false); MicInjector.linkTapMic(false); tapOn = false; src = "" }
                 if (want == "hold") {
                     if (src != "hold") {
-                        rec?.let { runCatching { it.stop() }; it.release() }; rec = null
+                        rec?.let { runCatching { it.stop() }; it.release(); micBtRestore() }; rec = null
                         src = "hold"
                         upd { it.copy(txHold = true, txSource = tr("已暂停：正在接收注入，自动连接不开本机麦（手动点发送可改为双向）")) }
                         L.i("传音：发送暂停（接收注入中，这条发送是自动连接发起的：不开本机麦，避免系统静音目标 App；用户手动点发送才双向）")
@@ -911,7 +920,7 @@ object LinkHub {
                     Thread.sleep(10)
                 } else if (micYield) {
                     // 变声马上开始：先不录，等 liveOn 再切到取点（最多 5 s）
-                    rec?.let { runCatching { it.stop() }; it.release() }; rec = null
+                    rec?.let { runCatching { it.stop() }; it.release(); micBtRestore() }; rec = null
                     Thread.sleep(20)
                     if (!MicInjector.liveOn) { if (++shortReads > 250) { micYield = false; shortReads = 0 } }
                     cl.send(buf, 0, 0)
@@ -960,7 +969,7 @@ object LinkHub {
             val ms0 = (c0 as? MmTx)?.s
             if (ms0 != null && rxSrc === ms0) { rxSrc = null; if (server?.peer == null) onRxPeer(null, endMsg) }
             client = null
-            rec?.let { runCatching { it.stop() }; it.release() }
+            rec?.let { runCatching { it.stop() }; it.release(); micBtRestore() }
             if (tapOn) { MicInjector.linkTap(false); MicInjector.linkTapMic(false) }
             txSrcNow = ""; LinkMonitor.shellActive(false); LinkMonitor.stop()
             upd { it.copy(txCrypto = "", e2eMs = if (it.rxOn) it.e2eMs else -1, e2eSrc = if (it.rxOn) it.e2eSrc else "", vcSegLine = "", monSrc = "", monMs = -1, tunnelHint = "") }
@@ -971,9 +980,36 @@ object LinkHub {
     @SuppressLint("MissingPermission")
     private fun openMic(): AudioRecord? = runCatching {
         val min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val r = AudioRecord(MediaRecorder.AudioSource.MIC, SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, SR / 25 * 2))
-        if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); null } else { r.startRecording(); r }
+        // round7 N9：按设置「输入麦克风」选设备（0 自动 1 机身麦 2 耳机麦 3 蓝牙耳机），与注入进程 pickMic 同规则
+        val sel = prefs()?.getInt("ai_mic", 0)?.coerceIn(0, 3) ?: 0
+        val am = app?.getSystemService(android.media.AudioManager::class.java)
+        val mics = runCatching { am?.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS)?.toList() }.getOrNull().orEmpty()
+        val head = mics.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET || it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET }
+        val builtin = mics.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        val bt = if (sel == 3) mics.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == 26 } else null
+        val dev = when (sel) { 1 -> builtin ?: head; 2 -> head ?: builtin; 3 -> bt ?: head ?: builtin; else -> null }
+        if (sel == 3 && bt == null) L.w("传音：输入麦克风选了蓝牙耳机，但没找到蓝牙耳机麦（SCO/LE）→ 回退自动")
+        // 蓝牙 SCO 要先把通信设备切到蓝牙耳机（Android 12+），否则系统只给机身麦
+        if (bt != null && Build.VERSION.SDK_INT >= 31 && am != null) runCatching {
+            val out = am.availableCommunicationDevices.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == 26 }
+            if (out != null && am.setCommunicationDevice(out)) { micBtComm = true; L.i("传音：已把通信设备切到蓝牙耳机 ${out.productName}") }
+        }
+        val src = if (bt != null) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
+        val r = AudioRecord(src, SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, SR / 25 * 2))
+        if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); micBtRestore(); null } else {
+            if (dev != null) runCatching { r.setPreferredDevice(dev) }
+            r.startRecording()
+            L.i("传音：开麦 输入麦克风=${listOf("自动", "机身麦", "耳机麦", "蓝牙耳机")[sel]} 指定=${dev?.let { "${it.type}/${it.productName}" } ?: "无"} 实际=${runCatching { r.routedDevice?.let { "${it.type}/${it.productName}" } }.getOrNull() ?: "?"}")
+            r
+        }
     }.getOrNull()
+    @Volatile private var micBtComm = false
+    private fun micBtRestore() {
+        if (!micBtComm) return
+        micBtComm = false
+        if (Build.VERSION.SDK_INT >= 31) runCatching { app?.getSystemService(android.media.AudioManager::class.java)?.clearCommunicationDevice() }
+        L.i("传音：已还原通信设备")
+    }
 
     // ================================================================= 接收
 
@@ -1107,6 +1143,8 @@ object LinkHub {
             if (mm) runCatching {
                 setAttribute("v", MmLink.VERSION.toString()); setAttribute("plat", "android")
                 setAttribute("id", deviceId().copyOf(4).joinToString("") { "%02x".format(it) })
+                // round7：广播能力位（接收 + 是否开着「为对方变声」），发送端按模式过滤设备列表；旧版发送端忽略这个键
+                setAttribute("caps", (MmLink.CAP_RECV or (if (vcNodeOn()) MmLink.CAP_VC_NODE else 0)).toString())
             }
         }
         val l = object : NsdManager.RegistrationListener {
@@ -1389,6 +1427,67 @@ object LinkHub {
     fun vcRemoteOn() = prefs()?.getBoolean("link_vc_req", false) ?: false
     private fun nodeIntent(s: MmSession) = MmLink.CAP_RECV or MmLink.CAP_VC_NODE or (if (s.peerCaps?.vcReq == true) MmLink.CAP_SEND else 0)
 
+    // ================================================================= 传音模式（round7，四选一）
+
+    const val MODE_SEND = 0
+    const val MODE_RECV = 1
+    const val MODE_VC_REQ = 2
+    const val MODE_VC_NODE = 3
+
+    /** 读模式；旧版没有 link_mode 时按旧开关迁移一次：为对方变声 → 3，请对方代为变声 → 2，上次开着接收 → 1，否则 0 */
+    private fun loadMode(): Int {
+        val sp = prefs() ?: return MODE_SEND
+        if (sp.contains("link_mode")) return sp.getInt("link_mode", MODE_SEND).coerceIn(0, 3)
+        val m = when {
+            sp.getBoolean("link_vc_node", false) -> MODE_VC_NODE
+            sp.getBoolean("link_vc_req", false) -> MODE_VC_REQ
+            sp.getBoolean("link_rx_want", false) -> MODE_RECV
+            else -> MODE_SEND
+        }
+        // 迁移后只保留与模式相符的开关（单选）
+        sp.edit().putInt("link_mode", m).putBoolean("link_vc_node", m == MODE_VC_NODE).putBoolean("link_vc_req", m == MODE_VC_REQ).apply()
+        L.i("传音：模式迁移 → ${modeName(m)}")
+        return m
+    }
+    fun modeName(m: Int) = listOf("发送变声", "接收注入", "请对方代为变声", "为对方变声").getOrElse(m) { "?" }
+
+    /**
+     * 选模式（单选）：自动打开对应通道、关掉不属于这个模式的。
+     *  - 发送变声：关接收；可直接点设备发送（自动连接开着时连已保存设备）
+     *  - 接收注入：停发送，开接收
+     *  - 请对方代为变声：开「请对方代为变声」+ 接收（注入回传）+ 发送（连已保存的手机）
+     *  - 为对方变声：停发送，开「为对方变声」+ 接收
+     */
+    fun setMode(m0: Int) {
+        val m = m0.coerceIn(0, 3)
+        val old = _state.value.mode
+        prefs()?.edit()?.putInt("link_mode", m)?.apply()
+        upd { it.copy(mode = m) }
+        if (old != m) L.i("传音：模式 ${modeName(old)} → ${modeName(m)}")
+        if (m != MODE_VC_NODE && vcNodeOn()) setVcNode(false)
+        if (m != MODE_VC_REQ && vcRemoteOn()) setVcRemote(false)
+        when (m) {
+            MODE_SEND -> { if (rxRun || rxWanted()) stopReceive(user = true) }
+            MODE_RECV -> { if (txRun) stopSend(); startReceive(user = true) }
+            MODE_VC_REQ -> { if (!vcRemoteOn()) setVcRemote(true); vcAutoRx = false; if (!rxRun) startReceive(user = true) else setRxWanted(true) }
+            MODE_VC_NODE -> { if (txRun) stopSend(); if (!vcNodeOn()) setVcNode(true); startReceive(user = true) }
+        }
+        if ((m == MODE_SEND || m == MODE_VC_REQ) && !txRun) { userStoppedTx = false; lastKickMs = 0; autoKick("选择模式") }
+    }
+
+    /** 发送页设备列表按模式过滤：代为变声只列手机，且对方广播了能力位时要开着「为对方变声」；其他模式要求能接收 */
+    fun deviceFits(d: LinkDevice, mode: Int = _state.value.mode): Boolean = when (mode) {
+        MODE_VC_REQ -> d.proto == PROTO_MM && d.phone && (d.caps < 0 || d.caps and MmLink.CAP_VC_NODE != 0)
+        else -> d.caps < 0 || d.caps and MmLink.CAP_RECV != 0
+    }
+
+    /** 「为对方变声」开关变了而接收开着：重新广播 mDNS，让发送端看到最新能力位 */
+    private fun reAdvertise() {
+        val c = app ?: return
+        if (!rxRun || rxProto != PROTO_MM) return
+        unregisterNsd(); registerNsd(c)
+    }
+
     /** 强机：「为对方变声」开关。开着时连到本机「接收」的设备若请求代为变声，就用本机当前音色推理后回传 */
     fun setVcNode(on: Boolean) {
         prefs()?.edit()?.putBoolean("link_vc_node", on)?.apply()
@@ -1397,6 +1496,7 @@ object LinkHub {
         val s = (server as? MmRx)?.c
         if (on) { if (s != null && !s.closed) { s.updateIntent(nodeIntent(s)); if (s.peerCaps?.vcReq == true) startVcNode(s) } }
         else { stopVcNode(tr("已关闭为对方变声")); if (s != null && !s.closed) s.updateIntent(MmLink.CAP_RECV) }
+        reAdvertise()
     }
 
     /** 弱机：「请对方代为变声」开关。需要同一条连接回传 → 自动打开本机「接收」（注入管线复用接收的） */

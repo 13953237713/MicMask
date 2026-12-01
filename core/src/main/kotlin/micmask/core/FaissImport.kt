@@ -8,7 +8,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * 手机上把 RVC 训练出的 faiss `.index`（IndexIVFFlat，文件头 IwFl）转成 [FaissIvfIndex] 的 ATRIIDX1 格式。
+ * 手机上把 RVC 训练出的 faiss `.index`（IndexIVFFlat 文件头 IwFl；round7 起也支持 IndexIVFScalarQuantizer 文件头 IwSq，反量化导入）转成 [FaissIvfIndex] 的 ATRIIDX1 格式。
  * 向量太多时按倒排表等比例抽样到 [cap] 个（默认 1 万，v2 约 30 MB），控制内存和检索耗时；聚类中心保持不变。
  */
 object FaissImport {
@@ -27,6 +27,13 @@ object FaissImport {
         fun fourcc() = String(bytes(4), Charsets.US_ASCII)
     }
 
+    /** IEEE 754 半精度 → float */
+    internal fun half(h: Int): Float {
+        val sgn = (h ushr 15) and 1; val e = (h ushr 10) and 0x1f; val m = h and 0x3ff
+        val v = when (e) { 0 -> m / 1024f * Math.pow(2.0, -14.0).toFloat(); 31 -> if (m == 0) Float.POSITIVE_INFINITY else Float.NaN; else -> (1 + m / 1024f) * Math.pow(2.0, (e - 15).toDouble()).toFloat() }
+        return if (sgn == 1) -v else v
+    }
+
     private class Hdr(val d: Int, val ntotal: Long, val metric: Int)
     private fun header(r: Rd): Hdr {
         val d = r.i32(); val nt = r.i64(); r.i64(); r.i64(); r.u8()
@@ -37,7 +44,8 @@ object FaissImport {
     fun convert(input: InputStream, out: File, cap: Int = 10000, maxLists: Int = 128): Info {
         val r = Rd(input)
         val h = r.fourcc()
-        if (h != "IwFl" && h != "IvFl") throw IllegalArgumentException("不支持的 index 类型 $h（只支持 RVC 的 IVF-Flat）")
+        if (h == "IvSQ") throw IllegalArgumentException("这个索引是旧版 IVF-SQ 格式（IvSQ），暂不支持，可以不导入索引")
+        if (h != "IwFl" && h != "IvFl" && h != "IwSq") throw IllegalArgumentException("不支持的 index 类型 $h（只支持 RVC 的 IVF-Flat / IVF-SQ），可以不导入索引")
         val hd = header(r)
         if (hd.metric != 1) throw IllegalArgumentException("只支持 L2 距离的 index")
         val d = hd.d
@@ -50,14 +58,20 @@ object FaissImport {
         if (qn != nlist.toLong() * d || qhd.d != d) throw IllegalArgumentException("聚类中心大小不符")
         val cent = r.bytes((qn * 4).toInt())
         // direct map
-        if (h == "IwFl") { val dm = r.u8(); r.skip(r.i64() * 8); if (dm == 2) r.skip(r.i64() * 16) }
+        if (h == "IwFl" || h == "IwSq") { val dm = r.u8(); r.skip(r.i64() * 8); if (dm == 2) r.skip(r.i64() * 16) }
         else { r.u8(); r.skip(r.i64() * 8) }
+        // round7 N10：IVF-SQ（IwSq）= 标量量化码本 + by_residual，读的时候反量化成 float，后面走同一套精简流程
+        val sq = if (h == "IwSq") Sq.read(r, d) else null
+        // IwSq：ScalarQuantizer 之后是 code_size（size_t）再 by_residual（faiss write_index 顺序）
+        if (sq != null && r.i64().toInt() != sq.codeSize) throw IllegalArgumentException("IVF-SQ 编码长度不符，可以不导入索引")
+        val byResidual = sq != null && r.u8() != 0
         // 倒排表
         val il = r.fourcc()
         if (il != "ilar") throw IllegalArgumentException("不支持的倒排表 $il")
         if (r.i64().toInt() != nlist) throw IllegalArgumentException("倒排表数量不符")
         val codeSize = r.i64().toInt()
-        if (codeSize != d * 4) throw IllegalArgumentException("不是 Flat 编码（code_size=$codeSize）")
+        if (sq == null && codeSize != d * 4) throw IllegalArgumentException("不是 Flat 编码（code_size=$codeSize）")
+        if (sq != null && codeSize != sq.codeSize) throw IllegalArgumentException("IVF-SQ 编码长度不符（code_size=$codeSize，应为 ${sq.codeSize}），可以不导入索引")
         val sizes = LongArray(nlist)
         when (val kind = r.fourcc()) {
             "full" -> { val n = r.i64().toInt(); for (i in 0 until n) sizes[i] = r.i64() }
@@ -73,7 +87,14 @@ object FaissImport {
             val v = FloatArray(k * d); var next = 0
             for (i in 0 until n) {
                 val want = next < k && i == (next.toLong() * n / k).toInt()
-                if (want) { ByteBuffer.wrap(r.bytes(codeSize)).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(v, next * d, d); next++ } else r.skip(codeSize.toLong())
+                if (want) {
+                    if (sq == null) ByteBuffer.wrap(r.bytes(codeSize)).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(v, next * d, d)
+                    else {
+                        sq.decode(r.bytes(codeSize), v, next * d)
+                        if (byResidual) { val cb = ByteBuffer.wrap(cent).order(ByteOrder.LITTLE_ENDIAN); for (j in 0 until d) v[next * d + j] += cb.getFloat((li * d + j) * 4) }
+                    }
+                    next++
+                } else r.skip(codeSize.toLong())
             }
             r.skip(n * 8L)   // ids
             v
@@ -104,6 +125,42 @@ object FaissImport {
             for (g in 0 until nl) for (li in members[g]) wf(lists[li])
         }
         return Info(d, nlist, ntotal, kept, nl)
+    }
+
+    /** faiss ScalarQuantizer（qtype: 0=8bit 1=4bit 2=8bit_uniform 3=4bit_uniform 4=fp16 5=8bit_direct 7=bf16；6bit 等不支持） */
+    private class Sq(val qtype: Int, val d: Int, val codeSize: Int, val trained: FloatArray) {
+        fun decode(c: ByteArray, v: FloatArray, off: Int) {
+            for (i in 0 until d) {
+                v[off + i] = when (qtype) {
+                    0, 2 -> { val x = (c[i].toInt() and 0xff); lin(i, (x + 0.5f) / 255f) }
+                    1, 3 -> { val x = (c[i / 2].toInt() and 0xff) shr ((i and 1) * 4) and 0xf; lin(i, (x + 0.5f) / 15f) }
+                    4 -> FaissImport.half(((c[2 * i].toInt() and 0xff) or ((c[2 * i + 1].toInt() and 0xff) shl 8)))
+                    5 -> (c[i].toInt() and 0xff).toFloat()
+                    7 -> java.lang.Float.intBitsToFloat(((c[2 * i].toInt() and 0xff) or ((c[2 * i + 1].toInt() and 0xff) shl 8)) shl 16)
+                    else -> 0f
+                }
+            }
+        }
+        /** 非 uniform：trained = vmin[d] + vdiff[d]；uniform：trained = [vmin, vdiff] */
+        private fun lin(i: Int, t: Float): Float =
+            if (qtype == 0 || qtype == 1) trained[i] + t * trained[d + i] else trained[0] + t * trained[1]
+        companion object {
+            private val NAMES = mapOf(6 to "6bit", 8 to "8bit_direct_signed")
+            fun read(r: Rd, d: Int): Sq {
+                val qtype = r.i32(); r.i32(); r.f32()   // qtype, rangestat, rangestat_arg
+                val sd = r.i64().toInt(); val cs = r.i64().toInt()
+                val n = r.i64()
+                if (n < 0 || n > 1_000_000) throw IllegalArgumentException("IVF-SQ 码本大小异常（$n），可以不导入索引")
+                val tr = FloatArray(n.toInt()) { r.f32() }
+                if (sd != d) throw IllegalArgumentException("IVF-SQ 维度不符（$sd ≠ $d）")
+                val need = when (qtype) { 0, 1 -> 2 * d; 2, 3 -> 2; 4, 5, 7 -> 0; else -> -1 }
+                if (need < 0) throw IllegalArgumentException("这个索引是 IVF-SQ（${NAMES[qtype] ?: "qtype=$qtype"}）格式，暂不支持，可以不导入索引")
+                if (tr.size < need) throw IllegalArgumentException("IVF-SQ 码本不完整（${tr.size} < $need）")
+                val expect = when (qtype) { 1, 3 -> (d + 1) / 2; 4, 7 -> 2 * d; else -> d }
+                if (cs != expect) throw IllegalArgumentException("IVF-SQ 编码长度不符（$cs ≠ $expect）")
+                return Sq(qtype, d, cs, tr)
+            }
+        }
     }
 
     /** 加权 k-means（权重=表内保留向量数），返回每个原中心所属的组 */

@@ -52,14 +52,25 @@ object OrtLoad {
                 if (canSave) { setOptimizedModelFilePath(tmp.absolutePath); addConfigEntry("session.save_model_format", "ORT") }
             })
         }.getOrElse {
+            tmp.delete()
+            // round7 N14：文件本身坏了（截断 / 不是 ONNX）：不再打误导的「另存失败」再重试一遍，直接报可读的「模型文件损坏」
+            if (corrupt(it)) { L.e("ort 模型文件损坏：${f.name}（${f.length() shr 20}MB）", it); throw IllegalStateException(corruptMsg(f.name)) }
             // 另存失败不应影响使用：不带另存再加载一次
-            L.e("ort 另存失败，直接加载 ${f.name}", it); tmp.delete()
-            return env.createSession(f.absolutePath, mk())
+            L.e("ort 另存失败，直接加载 ${f.name}", it)
+            return try { env.createSession(f.absolutePath, mk()) } catch (e: Throwable) {
+                if (corrupt(e)) throw IllegalStateException(corruptMsg(f.name)) else throw e
+            }
         }
         if (canSave) { if (tmp.isFile && tmp.length() > 0 && tmp.renameTo(c)) L.i("ort 已生成缓存 ${c.name}（${c.length() shr 20}MB）") else tmp.delete() }
         L.i("ort 首次加载 ${f.name} 用时 ${(System.nanoTime() - t) / 1_000_000}ms")
         return s
     }
+
+    /** ORT 报的是模型文件本身损坏（protobuf 解析失败 / 图无效） */
+    fun corrupt(t: Throwable): Boolean = generateSequence(t) { it.cause }.any { e ->
+        val m = e.message.orEmpty(); m.contains("INVALID_PROTOBUF") || m.contains("Protobuf parsing failed") || m.contains("INVALID_GRAPH") }
+    /** 统一的损坏提示（App 侧按「模型文件损坏：」前缀识别文件名） */
+    fun corruptMsg(name: String) = "模型文件损坏：$name，请删除后从模型仓库重新下载"
 
     /** 删掉本模型的旧缓存，以及原模型已不存在的缓存 */
     private fun cleanup(f: File, dir: File) = runCatching {

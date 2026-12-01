@@ -13,7 +13,8 @@ class ShellBinderProvider : ContentProvider() {
         if (uid != 2000 && uid != 0) return null
         if (method != "binder") return null
         val b = extras?.getBinder("binder") ?: return null
-        MicInjector.onShellBinder(b)
+        // 拒收（已有活着的注入服务）时回 null：ShellMain 收不到令牌就自行退出，不留孤儿进程
+        if (!MicInjector.onShellBinder(b)) return null
         return Bundle().apply { putBinder("token", MicInjector.appToken) }
     }
     override fun onCreate() = true

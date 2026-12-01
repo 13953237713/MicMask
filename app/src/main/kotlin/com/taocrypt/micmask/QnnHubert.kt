@@ -130,8 +130,29 @@ object QnnHubert {
      * 打开 NPU 版 HuBERT。n = 输入采样数（固定），ref = 当前 CPU 版会话（首次校验用）。
      * 缓存放在 hubert 文件旁：<stem>.qnn<n>_<架构>_<版本>.ctx.onnx / .json
      */
+    // ---- round7 N16：NPU HuBERT 在某些机型必失败（vivo V2425A / SM8650 / QNN 2.42.0 V75：每次 QNN graph execute error 6033），
+    // 以前只有「余弦不达标」才落盘，试跑抛异常的不记，每次开变声 / 性能测试都白加载 1–3 s。按 SoC + QNN 版本 + 模型指纹记住，之后直接跳过
+    private fun soc(): String = (if (android.os.Build.VERSION.SDK_INT >= 31) android.os.Build.SOC_MODEL else android.os.Build.HARDWARE).orEmpty().ifEmpty { android.os.Build.HARDWARE }
+    /** 模型指纹：大小 + 头尾各 64 KB 的 CRC32（不整读） */
+    private fun fingerprint(f: File): String = runCatching {
+        val crc = java.util.zip.CRC32(); val buf = ByteArray(64 * 1024)
+        java.io.RandomAccessFile(f, "r").use { r ->
+            for (pos in longArrayOf(0L, maxOf(0L, r.length() - buf.size))) { r.seek(pos); val k = r.read(buf); if (k > 0) crc.update(buf, 0, k) }
+        }
+        "${f.length()}-${java.lang.Long.toHexString(crc.value)}"
+    }.getOrDefault("${f.length()}")
+    private fun badFile(src: File) = File(src.parentFile, ".qnn_hubert_bad_" + "${soc()}_${QnnPack.VERSION}_${fingerprint(src)}".replace(Regex("[^0-9A-Za-z._-]"), "_") + ".json")
+    /** 本机（这块 SoC + 这版 QNN + 这个模型）已判定 NPU HuBERT 不可用时返回原因，否则 null */
+    fun knownBad(src: File): String? = badFile(src).takeIf { it.isFile }?.let { f -> runCatching { org.json.JSONObject(f.readText()).optString("why") }.getOrDefault("?") }
+    /** 记住不可用（试跑 / 校验抛异常） */
+    fun markBad(src: File, why: String) {
+        runCatching { badFile(src).writeText(org.json.JSONObject().put("ok", false).put("why", why.take(200)).put("soc", soc()).put("qnn", QnnPack.VERSION).toString()) }
+        L.w("NPU HuBERT：记住本机不可用（SoC ${soc()}，QNN ${QnnPack.VERSION}）：$why；之后不再尝试，删模型目录下 .qnn_hubert_bad_* 可重试")
+    }
+
     fun open(env: OrtEnvironment, dir: File, src: File, n: Int, ref: OrtSession, outName: String): OrtSession? {
         val arch = QnnPack.deviceArch() ?: return null
+        knownBad(src)?.let { L.w("NPU HuBERT：本机不支持（之前判定：$it），跳过，用 CPU"); return null }
         val base = File(src.parentFile, src.name.removeSuffix(".onnx") + ".qnn${n}_${arch}_${QnnPack.VERSION}")
         val ctx = File(base.path + ".ctx.onnx"); val meta = File(base.path + ".json")
         if (meta.isFile && runCatching { !org.json.JSONObject(meta.readText()).optBoolean("ok", true) }.getOrDefault(false)) {
@@ -169,7 +190,7 @@ object QnnHubert {
                     sum += ab / kotlin.math.sqrt(aa * b2 + 1e-30); m++
                 }
                 sum / maxOf(m, 1)
-            }.onFailure { L.e("NPU HuBERT 校验出错", it) }.getOrNull()
+            }.onFailure { L.e("NPU HuBERT 校验出错", it); markBad(src, "校验出错：${it.message ?: it.javaClass.simpleName}") }.getOrNull()
             if (cos == null || cos.isNaN()) { s.close(); return null }
             val ok = cos >= CHECK_COS
             val why = "与 CPU 版平均余弦相似度 ${"%.4f".format(cos)}（阈值 $CHECK_COS）"

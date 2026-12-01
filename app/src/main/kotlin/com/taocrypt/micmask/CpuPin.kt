@@ -10,7 +10,27 @@ import java.io.File
 object CpuPin {
     @Volatile private var logged = false
 
-    /** 大核编号（按最高频率降序）；没法区分时返回空 */
+    /** ARM 小核微架构（/proc/cpuinfo 的 CPU part）：A53/A35/A55/A510/A520/A32，高通 Kryo 银核 */
+    private val LITTLE_PARTS = setOf(0xd03, 0xd04, 0xd05, 0xd46, 0xd80, 0xd01, 0x801, 0x803, 0x805)
+    /** 最低频簇 ≥ 此值（kHz）且识别不出小核微架构时视为「全是性能核」（round7 N7：天玑 9300/9400 的 A720 约 2.0 GHz） */
+    private const val PERF_MIN_KHZ = 1_800_000L
+
+    /** 每个 cpu 的 CPU part（读不到返回空表） */
+    private fun cpuParts(): Map<Int, Int> = runCatching {
+        val m = HashMap<Int, Int>(); var cur = -1
+        File("/proc/cpuinfo").forEachLine { l ->
+            val k = l.substringBefore(':').trim(); val v = l.substringAfter(':', "").trim()
+            when (k) {
+                "processor" -> cur = v.toIntOrNull() ?: -1
+                "CPU part" -> if (cur >= 0) v.removePrefix("0x").toIntOrNull(16)?.let { m[cur] = it }
+            }
+        }
+        m
+    }.getOrDefault(emptyMap())
+
+    /** 大核编号（按最高频率降序）；全是性能核或没法区分时返回空（= 不绑、按全部核心算）
+     *  round7 N7：先按微架构判断小核（A5xx/A3x/Kryo 银核），全大核芯片（天玑 9300/9400、骁龙 8 Elite）不再只取 4 核；
+     *  读不到 CPU part 时：低于 1.8 GHz 且低于最高频 70% 的才算小核 */
     fun bigCores(): List<Int> = runCatching {
         val cpus = File("/sys/devices/system/cpu").listFiles { f -> f.name.matches(Regex("cpu\\d+")) }.orEmpty()
             .mapNotNull { d ->
@@ -18,12 +38,15 @@ object CpuPin {
                 d.name.removePrefix("cpu").toInt() to f
             }
         if (cpus.isEmpty()) return emptyList()
-        if (cpus.map { it.second }.distinct().size < 2) return emptyList()
-        // 取最高频 70% 以上的核：骁龙 8 Elite/8 Elite Gen 5 是 2 超大核 + 6 大核、没有小核，
-        // 旧规则「高于最低频」只剩 2 个核，4 线程挤 2 核反而更慢（PMS110 实测 NEON 声码器 367ms）
+        val parts = cpuParts()
         val maxF = cpus.maxOf { it.second }
-        val pick = cpus.filter { it.second * 10 >= maxF * 7 }
-        if (pick.size == cpus.size) return emptyList()   // 全是性能核：不绑
+        val pick = if (parts.isNotEmpty() && cpus.all { parts.containsKey(it.first) }) {
+            cpus.filter { parts[it.first] !in LITTLE_PARTS }
+        } else {
+            if (cpus.map { it.second }.distinct().size < 2) return emptyList()
+            cpus.filter { it.second >= PERF_MIN_KHZ || it.second * 10 >= maxF * 7 }
+        }
+        if (pick.size == cpus.size || pick.size < 2) return emptyList()   // 全是性能核 / 只剩 1 个：不绑
         pick.sortedByDescending { it.second }.map { it.first }
     }.getOrDefault(emptyList())
 

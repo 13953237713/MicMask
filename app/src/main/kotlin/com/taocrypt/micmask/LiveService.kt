@@ -19,18 +19,29 @@ class LiveService : Service() {
         private var pending: Pair<Triple<String, Float, (String) -> Unit>, Int>? = null
         private const val CH = "micmask_live"
 
+        /**
+         * round7 N12：已 startForegroundService、服务还没走到 onStartCommand（没调 startForeground）。
+         * 这时 stopService 会让系统抛 ForegroundServiceDidNotStartInTimeException、App 闪退（一加 PJZ110：普通变声启动即失败后连点）。
+         */
+        @Volatile private var starting = false
+        @Volatile private var pendingStop = false
+
         fun start(ctx: Context, target: String, semis: Float, source: Int, status: (String) -> Unit) {
             pending = Triple(target, semis, status) to source
+            starting = true; pendingStop = false
             ctx.startForegroundService(Intent(ctx, LiveService::class.java))
         }
 
         fun stop(ctx: Context) {
+            // 还没 startForeground：不能直接 stopService，记下来，等 onStartCommand 先 startForeground 再 stopSelf
+            if (starting) { pendingStop = true; pending = null; L.i("LiveService：启动中收到停止，等前台通知挂上后再停"); return }
             ctx.stopService(Intent(ctx, LiveService::class.java))
         }
 
         /** 普通变声/声卡：只挂常驻通知（不在 App 进程里跑推理） */
         fun notifyOnly(ctx: Context) {
             pending = null
+            starting = true; pendingStop = false
             ctx.startForegroundService(Intent(ctx, LiveService::class.java))
         }
 
@@ -90,10 +101,18 @@ class LiveService : Service() {
         I18n.init(applicationContext)
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH, tr("实时变声"), NotificationManager.IMPORTANCE_LOW))
+        // round7 N12：第一件事先挂前台通知（startForegroundService 之后必须尽快 startForeground，否则闪退）
+        runCatching { goForeground() }.onFailure { L.w("LiveService：挂前台通知失败：${it.message}") }
+        starting = false
+        if (pendingStop) {
+            pendingStop = false; pending = null
+            L.i("LiveService：启动前已收到停止，挂上前台通知后立即停止")
+            stopSelf(); return START_NOT_STICKY
+        }
         when (intent?.action) {
             "stop" -> {
                 val f = onStop
-                if (f != null) android.os.Handler(mainLooper).post { f() } else MicInjector.stopLive()
+                if (f != null) android.os.Handler(mainLooper).post { f() } else MicInjector.stopLive(applicationContext)
                 stopSelf(); return START_NOT_STICKY
             }
             "float" -> {
@@ -109,14 +128,6 @@ class LiveService : Service() {
                 return START_NOT_STICKY
             }
         }
-        val n = build(this)
-        // 系统权限模式：真麦在 App 进程里录，切到后台要靠 microphone 类型的前台服务才不被系统静音（Android 11+）。
-        // 其他模式仍只用 mediaPlayback（录音在 shell 进程），这里不进
-        if (Build.VERSION.SDK_INT >= 30 && MicInjector.privMode && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            runCatching { startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) }
-                .onFailure { L.w("系统权限模式：麦克风前台服务启动失败（${it.message}），退回媒体播放类型，切后台后录音可能被静音"); startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) }
-        } else if (Build.VERSION.SDK_INT >= 29) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        else startForeground(NID, n)
         running = true
         // 悬浮窗可能先于/后于通知创建：延迟补刷一次，按钮文字以 LiveFloatService.running 为准
         scheduleNotify(applicationContext)
@@ -125,6 +136,22 @@ class LiveService : Service() {
         pending = null
         val (target, semis, status) = p.first
         val source = p.second
+        startWork(target, semis, status, source)
+        return START_NOT_STICKY
+    }
+
+    private fun goForeground() {
+        val n = build(this)
+        // 系统权限模式：真麦在 App 进程里录，切到后台要靠 microphone 类型的前台服务才不被系统静音（Android 11+）。
+        // 其他模式仍只用 mediaPlayback（录音在 shell 进程），这里不进
+        if (Build.VERSION.SDK_INT >= 30 && MicInjector.privMode && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            runCatching { startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) }
+                .onFailure { L.w("系统权限模式：麦克风前台服务启动失败（${it.message}），退回媒体播放类型，切后台后录音可能被静音"); startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) }
+        } else if (Build.VERSION.SDK_INT >= 29) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        else startForeground(NID, n)
+    }
+
+    private fun startWork(target: String, semis: Float, status: (String) -> Unit, source: Int) {
         Thread {
             val main = android.os.Handler(mainLooper)
             try {
@@ -146,7 +173,6 @@ class LiveService : Service() {
                 stopSelf()
             }
         }.start()
-        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

@@ -74,6 +74,9 @@ object MicInjector {
         if (privMode) { runCatching { stopLive() }; return tr("已停止变声并还原麦克风（系统权限模式无法检查其他应用是否被禁止播放声音）") }
         if (!shizukuPermitted()) return if (rootMode) tr("需要 Root 授权才能还原") else tr("需要 Shizuku 授权才能还原")
         runCatching { stopLive() }
+        // 注释里一直说「清掉残留注入进程」，以前没做：保留当前连着的，其余结束（exitstuck）
+        val connected = binder?.pingBinder() == true
+        if (!connected || injPid > 0) runCatching { sweepInjectors(app, "音频还原", keep = if (connected) injPid else -1) }
         val m = mutedByAppOps()
         L.i("音频还原：PLAY_AUDIO 被禁止的应用 ${m.ifEmpty { null }?.joinToString { "${it.first}=${it.second}" } ?: "无"}")
         val fixed = ArrayList<String>(); val failed = ArrayList<String>()
@@ -183,8 +186,26 @@ object MicInjector {
                 }.start()
                 return
             }
+            val prev = binder
             binder = service
-            L.i("MicInjector 注入服务已连接：$pg")
+            // exitstuck：新注入进程的日志序号从 0 开始；以前沿用上一个进程的序号，新进程的日志要等它超过旧序号才出现（日志里看像「没有新进程」）
+            shellSeq = 0L
+            injPid = -1
+            if (service != null && service !is InjectorService) {
+                // 登记 App 主进程 pid 与令牌：App 被清理 / 强停 / 不再管理它时，注入进程自己注销注入、还原并退出
+                runCatching {
+                    call(InjectorService.TX_GUARD, { it.writeInt(1); it.writeInt(android.os.Process.myPid()); it.writeStrongBinder(appToken) }) { r ->
+                        if (r.dataAvail() >= 8 && r.readInt() == InjectorService.GUARD_MAGIC) injPid = r.readInt()
+                    }
+                }
+                if (prev != null && prev !== service && runCatching { prev.pingBinder() }.getOrDefault(false)) {
+                    // 两条连接路径都交回了 binder（如快速自启超时回退 Shizuku 后，自启进程又迟到交回）：只留新的，旧的让它自清理退出
+                    L.w("MicInjector 已有另一个注入服务还活着，让旧的注销注入并退出")
+                    Thread { exitInjector(prev, "被新的注入服务取代") }.start()
+                }
+            }
+            L.i("MicInjector 注入服务已连接：$pg${if (injPid > 0) " pid=$injPid" else ""}")
+            appCtx?.let { app -> Thread { importGuardLog(app) }.start() }
             startShellLogPump()
             bindAttempt = 0
             val todo = synchronized(pendingAfterBind) { pendingAfterBind.toList().also { pendingAfterBind.clear() } }
@@ -304,12 +325,14 @@ object MicInjector {
     @Volatile private var selfLaunched = false
 
     /** ShellMain 交回来的 binder，等同 onServiceConnected */
-    fun onShellBinder(b: android.os.IBinder) {
-        if (binder?.pingBinder() == true) { L.w("MicInjector 已有注入服务，忽略自启进程的 binder"); return }
+    fun onShellBinder(b: android.os.IBinder): Boolean {
+        // 不收：ShellBinderProvider 回 null，自启进程（还没注册任何注入）随即退出，不会留下孤儿
+        if (binder?.pingBinder() == true) { L.w("MicInjector 已有注入服务，拒收自启进程的 binder（它会自行退出）"); return false }
         L.i("MicInjector 自启注入进程已交回 binder")
         appCtx?.let { selfPref(it).edit().putBoolean("self_ok", true).apply() }
         runCatching { b.linkToDeath({ main.post { if (binder === b) conn.onServiceDisconnected(null) } }, 0) }
         main.post { conn.onServiceConnected(null, b) }
+        return true
     }
 
     /** 不走 Shizuku UserService，用 newProcess 起 app_process 跑 ShellMain */
@@ -328,6 +351,8 @@ object MicInjector {
             "setsid nohup su 2000 -c 'sh $dir/start.sh' >$logF 2>&1 </dev/null &"
         else "rm -rf /data/local/tmp/andrvc-models; mkdir -p $dir; " +
             "setsid nohup sh -c \"$run\" >$logF 2>&1 </dev/null &"
+        // exitstuck：同一时刻只留一个注入进程。新进程启动时自己也会清（InjectorGuard），这里先在 App 侧清一遍并记日志
+        sweepInjectors(app, "启动新注入进程前")
         L.i("MicInjector 改用自启注入进程（绕过 Shizuku 用户服务）${if (root) "，root → su 2000 降为 shell" else ""}")
         L.i("MicInjector 自启结果：${shell(cmd).ifEmpty { "已发出" }}")
     }
@@ -472,18 +497,109 @@ object MicInjector {
 
     /**
      * App 重启后，上个进程留下的「:injector」shell 进程有时还活着，Shizuku 的 remove 清不掉它，
-     * 新绑定就一直等不到回调（1.15 日志：3 次都连不上，重新授权才好）。直接按进程名杀掉。
+     * 新绑定就一直等不到回调（1.15 日志：3 次都连不上，重新授权才好）。直接按进程名清理。
      */
-    private fun killStaleInjector(app: Context) {
-        val name = app.packageName + ":injector"
-        val ps = shell("ps -A -o PID,USER,NAME | grep -F '$name' | grep -v grep")
-        L.i("MicInjector 残留注入进程：${ps.ifEmpty { "无" }.replace('\n', ';')}")
-        val pids = ps.lines().mapNotNull { it.trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull() }
-        if (pids.isNotEmpty()) {
-            val r = shell("kill -9 ${pids.joinToString(" ")}")
-            L.i("MicInjector 已结束残留进程 $pids ${r}")
-            Thread.sleep(300)
+    private fun killStaleInjector(app: Context) { sweepInjectors(app, "冷启动 / 切换模式") }
+
+    /** 当前注入进程的 pid（TX_GUARD 登记时由注入进程回报；-1 = 未知或旧版） */
+    @Volatile var injPid = -1
+        private set
+    private val sweepLock = Any()
+
+    /**
+     * 清理注入进程（exitstuck）：找出所有 <包名>:injector 进程（除了 [keep]），先写停止请求（DIR/stop.<pid>，
+     * 注入进程看门狗 ≤0.5 s 内注销注入、还原无障碍 uid 后自杀），2.5 s 还在就 kill -9（AudioPolicy 由系统随进程死亡注销）。
+     * 每个 pid、原因、结果都写日志。需要 Shizuku / Root；系统权限模式没有独立进程，直接返回。返回给用户看的摘要。
+     */
+    fun sweepInjectors(app: Context?, why: String, keep: Int = -1): String = synchronized(sweepLock) {
+        if (privMode) return tr("系统权限模式没有独立的注入进程")
+        if (!shizukuPermitted()) return if (rootMode) tr("需要 Root 授权才能结束注入进程") else tr("需要 Shizuku 授权才能结束注入进程")
+        val pkg = app?.packageName ?: BuildConfig.APPLICATION_ID
+        val dir = InjectorGuard.DIR
+        val ps = shell("ps -A -o PID,USER,NAME | grep -F '$pkg:injector' | grep -v grep")
+        if (ps.startsWith("ERR")) { L.w("清理注入进程[$why]：查进程失败 $ps"); return tr("查不到进程：{0}", ps) }
+        val rows = ps.lines().mapNotNull { l -> l.trim().split(Regex("\\s+")).takeIf { it.size >= 2 }?.let { a -> a[0].toIntOrNull()?.let { it to a[1] } } }
+        val pids = rows.filter { it.first != keep }.map { it.first }
+        if (pids.isEmpty()) {
+            L.i("清理注入进程[$why]：没有${if (keep > 0) "（保留当前 pid=$keep）" else ""}其他注入进程")
+            importGuardLog(app)
+            return tr("没有残留的注入进程")
         }
+        L.w("清理注入进程[$why]：发现 ${rows.filter { it.first != keep }.joinToString { "pid=${it.first}(${it.second})" }}${if (keep > 0) "，保留当前 pid=$keep" else ""}；先发停止请求")
+        shell("mkdir -p $dir; for p in ${pids.joinToString(" ")}; do echo app-sweep > $dir/stop.\$p; done")
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        var left = pids
+        while (left.isNotEmpty() && android.os.SystemClock.elapsedRealtime() - t0 < 2500) {
+            Thread.sleep(250)
+            val alive = shell("for p in ${left.joinToString(" ")}; do [ -d /proc/\$p ] && echo \$p; done").lines().mapNotNull { it.trim().toIntOrNull() }.toSet()
+            left = left.filter { it in alive }
+        }
+        val graceful = pids - left.toSet()
+        if (graceful.isNotEmpty()) L.i("清理注入进程[$why]：$graceful 收到停止请求后已自行注销注入并退出（${android.os.SystemClock.elapsedRealtime() - t0}ms）")
+        if (left.isNotEmpty()) {
+            val r = shell("kill -9 ${left.joinToString(" ")} 2>&1")
+            Thread.sleep(200)
+            val still = shell("for p in ${left.joinToString(" ")}; do [ -d /proc/\$p ] && echo \$p; done").lines().mapNotNull { it.trim().toIntOrNull() }
+            L.w("清理注入进程[$why]：$left 2.5 s 未退出（旧版或卡死），已 kill -9 ${r.ifEmpty { "ok" }}${if (still.isNotEmpty()) "；仍在：$still" else ""}")
+        }
+        shell("rm -f ${pids.joinToString(" ") { "$dir/stop.$it" }}")
+        importGuardLog(app)
+        if (keep < 0 || injPid in pids) { injPid = -1 }
+        return tr("已结束 {0} 个注入进程", pids.size)
+    }
+
+    /** 导入注入进程落在文件里的清理记录（App 不在时它自清理退出的记录），导入后清空 */
+    private fun importGuardLog(app: Context?) {
+        if (privMode || !shizukuPermitted()) return
+        val f = InjectorGuard.LOG
+        val t = shell("[ -s $f ] && cat $f && : > $f")
+        if (t.isBlank() || t.startsWith("ERR")) return
+        t.lines().filter { it.isNotBlank() }.takeLast(100).forEach { L.i("注入进程清理记录：$it") }
+    }
+
+    /** 让一个注入进程自清理退出（TX_GUARD EXIT）；旧版不认识就 TX_DISARM */
+    private fun exitInjector(b: IBinder, why: String) {
+        val d = Parcel.obtain(); val r = Parcel.obtain()
+        try {
+            d.writeInt(2); d.writeString(why)
+            b.transact(InjectorService.TX_GUARD, d, r, 0)
+            r.readException()
+            if (r.dataAvail() >= 8 && r.readInt() == InjectorService.GUARD_MAGIC) { L.i("MicInjector 注入进程 pid=${r.readInt()} 自清理退出：$why"); return }
+        } catch (t: Throwable) { L.w("MicInjector 请注入进程退出失败：${t.message}") } finally { d.recycle(); r.recycle() }
+        runCatching { val d2 = Parcel.obtain(); val r2 = Parcel.obtain(); try { b.transact(InjectorService.TX_DISARM, d2, r2, 0) } finally { d2.recycle(); r2.recycle() } }
+    }
+
+    /**
+     * App 启动时：上一个 App 进程留下的注入进程都是孤儿（正常情况下 App 死亡时它会自己退出），清掉并导入清理记录。
+     * 等 Shizuku binder / Root 检测就绪最多约 8 s；期间用户已开始连接注入服务就不做（连接流程自己会清）。
+     */
+    fun startupSweep(app: Context) {
+        if (privMode || forceNormal) return
+        Thread {
+            var n = 0
+            while (n++ < 32 && !shizukuPermitted()) Thread.sleep(250)
+            if (!shizukuPermitted()) { L.i("启动检查注入进程：没有 ${if (rootMode) "Root" else "Shizuku"} 授权，跳过"); return@Thread }
+            val go = java.util.concurrent.CountDownLatch(1)
+            var run = false
+            main.post {
+                run = !staleCleared && binder == null && synchronized(pendingAfterBind) { pendingAfterBind.isEmpty() }
+                if (run) staleCleared = true
+                go.countDown()
+            }
+            go.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            if (run) sweepInjectors(app, "App 启动时检查残留") else L.i("启动检查注入进程：已在连接注入服务，交给连接流程清理")
+        }.start()
+    }
+
+    /** 设置「强制停止注入进程」：当前的先让它自清理退出，再清掉所有注入进程（含卡死的） */
+    fun forceKillAll(app: Context): String {
+        liveOn = false; perfLine = ""; perfDetail = ""
+        val b = binder
+        if (b != null && b !is InjectorService) exitInjector(b, "用户强制停止")
+        else if (b is InjectorService) runCatching { call(InjectorService.TX_DISARM) { } }
+        val r = sweepInjectors(app, "用户强制停止")
+        setPhase(Phase.IDLE, tr("已强制停止注入进程，真麦克风已还原"))
+        return r
     }
 
     /** 绑定看门狗：8 s 没连上就强制移除旧服务进程（含旧版遗留的常驻进程）再绑一次 */
@@ -572,9 +688,17 @@ object MicInjector {
     /** 开始实时变声：真麦 → 变调 → 持续注入 [targetPkg]（逗号分隔多个）。[status] 回调运行状态文字。 */
     fun startLive(ctx: Context, targetPkg: String, semis: Float, source: Int, external: Boolean = false, primeMs: Int = 100, rvcInShell: Boolean = false, linkRx: Boolean = false, status: (String) -> Unit) {
         val app = ctx.applicationContext
-        val uids = targetPkg.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+        val uids0 = targetPkg.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
             .map { uidOf(app, it) }.filter { it >= 0 }.distinct().toIntArray().let { if (scopeAuto) IntArray(0) else it }
-        if (uids.isEmpty() && !scopeAuto) { status(tr("没找到目标 App：{0}", targetPkg)); return }
+        // round7 N12：系统应用（系统电话 com.android.phone / incallui 等 uid < 10000）注入接管不了，先在 App 侧过滤并给人话提示
+        val sys = uids0.filter { it < 10000 }
+        val uids = uids0.filter { it >= 10000 }.toIntArray()
+        if (sys.isNotEmpty()) L.w("MicInjector 目标里有系统应用 uid=${sys.joinToString()}（如系统电话），不能变声，已跳过")
+        if (uids.isEmpty() && !scopeAuto) {
+            val msg = if (sys.isNotEmpty()) tr("系统电话（运营商通话）等系统应用不能变声，只支持微信、QQ、游戏等网络语音") else tr("没找到目标 App：{0}", targetPkg)
+            L.w("MicInjector 实时变声没有启动：$msg")
+            status(tr("启动失败：{0}", msg)); return
+        }
         if (!shizukuGranted()) { status(notReadyMsg()); return }
         // 系统权限模式在 App 进程里录真麦，需要 App 自己的录音权限（Shizuku/ROOT 模式由 shell 录，不需要）
         if (privMode && app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -593,7 +717,7 @@ object MicInjector {
                     }) { r -> r.readString() }
                 }.getOrElse { it.message ?: tr("调用失败") }
                 if (err != null) { main.post { status(tr("启动失败：{0}", err)) }; setPhase(Phase.ERROR, tr("实时变声启动失败：{0}", err)); return@Thread }
-                recPathNow = ""; underNow = -1L
+                recPathNow = ""; underNow = -1L; stuckFired = false
                 liveOn = true
                 var lastBench = ""
                 setPhase(Phase.LIVE, tr("实时变声中"))
@@ -610,6 +734,9 @@ object MicInjector {
                     }
                     engGen = kv["gen"]?.toIntOrNull() ?: -1
                     engState = kv["eng"].orEmpty()
+                    noteCorrupt(engState)
+                    // round7 R1：注入进程报推理加载卡住（engineLock 30 s 无进展）→ 交给界面自动重启注入进程（每次变声只触发一次）
+                    if (kv["stuck"] == "1" && !stuckFired) { stuckFired = true; L.w("MicInjector 注入进程报推理加载卡住，自动重启注入进程"); main.post { onEngineStuck?.invoke() } }
                     benchNow = kv["bench"].orEmpty()
                     kv["recPath"]?.takeIf { it.isNotEmpty() }?.let { recPathNow = it }
                     kv["under"]?.toLongOrNull()?.let { underNow = it }
@@ -625,6 +752,30 @@ object MicInjector {
                 }
             }.start()
         }
+    }
+
+    /** round7 R1：推理加载卡住时的处理（界面设置：重启注入进程并重新开始变声） */
+    @Volatile var onEngineStuck: (() -> Unit)? = null
+    @Volatile private var stuckFired = false
+    /** round7 N14：注入进程报「模型文件损坏：<文件名>」时通知界面（每个文件只报一次） */
+    @Volatile var onModelCorrupt: ((String) -> Unit)? = null
+    private val corruptSeen = java.util.Collections.synchronizedSet(HashSet<String>())
+    fun noteCorrupt(text: String?) {
+        val name = Regex("模型文件损坏：([^，,\\s]+)").find(text ?: return)?.groupValues?.get(1) ?: return
+        if (corruptSeen.add(name)) { L.w("MicInjector 模型文件损坏：$name"); main.post { onModelCorrupt?.invoke(name) } }
+    }
+
+    /**
+     * round7 R1：推理加载卡住 → 让当前注入进程自清理退出、清掉所有注入进程；之后由界面重新开始变声（会起新的注入进程）。
+     * 阻塞调用，别在主线程。
+     */
+    fun recycleStuck(app: Context, why: String) {
+        liveOn = false; perfLine = ""; perfDetail = ""
+        val b = binder
+        binder = null
+        if (b != null && b !is InjectorService) exitInjector(b, why) else if (b is InjectorService) runCatching { val d = Parcel.obtain(); val r = Parcel.obtain(); try { b.transact(InjectorService.TX_DISARM, d, r, 0) } finally { d.recycle(); r.recycle() } }
+        if (!privMode) sweepInjectors(app, why)
+        setPhase(Phase.IDLE, tr("推理卡住，已重启注入服务"))
     }
 
     /** 状态行性能摘要（估计延迟/推理/实时率）与展开后的各阶段明细；非 AI 模式为空 */
@@ -700,7 +851,7 @@ object MicInjector {
     /** 性能测试：把模型交给 shell 后重新测速定档，返回摘要；阻塞调用，别在主线程 */
     fun liveBench(ctx: Context, names: List<String>): String {
         sendLiveModels(ctx, names)?.let { return "失败：$it" }
-        return runCatching { call(InjectorService.TX_LIVE_BENCH, { d -> writeTune(d) }) { r -> r.readString() } ?: "" }.getOrElse { "失败：${it.message}" }
+        return (runCatching { call(InjectorService.TX_LIVE_BENCH, { d -> writeTune(d) }) { r -> r.readString() } ?: "" }.getOrElse { "失败：${it.message}" }).also { noteCorrupt(it) }
     }
 
     /** 外部模式：拉取真麦 PCM（48k mono），没有则返回空数组 */
@@ -827,6 +978,15 @@ object MicInjector {
         runCatching { call(InjectorService.TX_LIVE_TUNE, { d -> writeTune(d) }) { } }
     }
 
+    /** round7 N9：注入进程在跑（传音接收注入 / 发送取点）但没在变声时也把参数推过去（目前用于输入麦克风）；
+     *  shell 侧没有引擎时 readTune 只更新字段、不重载 */
+    fun pushTuneIfAlive() {
+        if (liveOn) return pushTune()
+        val b = binder ?: return
+        if (!runCatching { b.pingBinder() }.getOrDefault(false)) return
+        runCatching { call(InjectorService.TX_LIVE_TUNE, { d -> writeTune(d) }) { } }
+    }
+
     fun setFx(a: FloatArray) {
         if (!liveOn) return
         runCatching { call(InjectorService.TX_LIVE_FX, { d -> d.writeInt(a.size); a.forEach { d.writeFloat(it) } }) { } }
@@ -853,10 +1013,21 @@ object MicInjector {
             if (r.dataAvail() >= 8) intArrayOf(r.readInt(), r.readInt()) else intArrayOf(0, 0) } }.getOrDefault(intArrayOf(0, 0))
     }
 
-    fun stopLive() {
+    /**
+     * 停止实时变声。[app] 非空 = 用户按的「停止」（主按钮 / 悬浮窗 / 通知）：DISARM 当前注入进程后，
+     * 再在后台清掉其他所有注入进程（孤儿）；当前进程 DISARM 失败或没连上时连它一起结束（exitstuck）。
+     * 内部切换（改设置后重启变声、传音等）不传 [app]，保留当前进程，避免每次都重载模型。
+     */
+    fun stopLive(app: Context? = null) {
         liveOn = false; perfLine = ""; perfDetail = ""
-        runCatching { call(InjectorService.TX_DISARM) { } }
+        val b = binder
+        val ok = b != null && runCatching { call(InjectorService.TX_DISARM) { }; true }.getOrDefault(false)
         setPhase(Phase.IDLE, tr("实时变声已停止，真麦克风已还原"))
+        if (app != null && !privMode && !forceNormal) {
+            val keep = if (ok) injPid.takeIf { it > 0 } else -1
+            if (ok && keep == null) return   // 当前注入进程是旧版（不回报 pid）：分不清哪个是它，不动
+            Thread { runCatching { sweepInjectors(app, if (ok) "停止：清理其他注入进程" else if (b == null) "停止：未连接注入服务，结束所有注入进程" else "停止：当前注入服务无响应，全部结束", keep ?: -1) } }.start()
+        }
     }
 
     fun stop() {

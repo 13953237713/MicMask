@@ -348,6 +348,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(liveBench = r)
             }
         }
+        // round7 R1：注入进程报推理加载卡住 → 重启注入进程并重新开始 AI 变声（只自动重来一次，连续卡住就停下提示）
+        com.taocrypt.micmask.inject.MicInjector.onEngineStuck = {
+            if (_state.value.liveOn && _state.value.liveAi) {
+                val again = System.currentTimeMillis() - lastStuckMs < 120_000L
+                lastStuckMs = System.currentTimeMillis()
+                L.w("UI 推理加载卡住：重启注入进程${if (again) "（2 分钟内第二次，不再自动重开变声）" else "并重新开始变声"}")
+                _state.value = _state.value.copy(liveOn = false, liveMsg = tr("推理卡住，正在重启注入服务…"))
+                Thread {
+                    com.taocrypt.micmask.inject.MicInjector.recycleStuck(ctx, "推理加载卡住，App 自动重启注入进程")
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        LiveService.stop(ctx)
+                        if (!again && !_state.value.liveOn) toggleLive()
+                        else _state.value = _state.value.copy(liveMsg = tr("推理多次卡住，已停止：请在设置里「强制停止注入进程」后重试，并导出日志反馈"))
+                    }
+                }.start()
+            }
+        }
+        // round7 N14：模型文件损坏（ORT 解析失败）→ 本机这份改名 .bad，基础模型弹「缺基础模型」引导重新下载
+        com.taocrypt.micmask.inject.MicInjector.onModelCorrupt = { name ->
+            val f = ModelStore.locate(ctx, name)
+            val ok = f?.let { runCatching { it.renameTo(File(it.path + ".bad")) }.getOrDefault(false) } ?: false
+            L.w("UI 模型文件损坏：$name ${if (f == null) "（本机找不到这个文件）" else if (ok) "已改名 ${f.name}.bad" else "改名失败"}")
+            val base = name == ModelStore.HUBERT || name == ModelStore.RMVPE
+            _state.value = _state.value.copy(toast = tr("模型文件损坏：{0}，请从模型仓库重新下载", name), baseMissDialog = base || _state.value.baseMissDialog)
+            runCatching { refreshModels() }
+        }
         com.taocrypt.micmask.inject.MicInjector.forceNormal = prefs.getBoolean("force_normal", false)
         com.taocrypt.micmask.inject.MicInjector.rootMode = prefs.getBoolean("root_mode", false)
         val privAvail = com.taocrypt.micmask.inject.MicInjector.privGranted(ctx)
@@ -374,6 +400,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(zygAvail = zygAvail, zygMode = com.taocrypt.micmask.inject.MicInjector.zygMode, zygTargets = com.taocrypt.micmask.inject.MicInjector.zygTargets)
         com.taocrypt.micmask.inject.MicInjector.recCompat = prefs.getBoolean("rec_compat", false)
         com.taocrypt.micmask.inject.MicInjector.loadScope(prefs)
+        // exitstuck：上一个 App 进程（被一键清理 / 强停）留下的注入进程是孤儿，启动时检查并清理
+        com.taocrypt.micmask.inject.MicInjector.startupSweep(ctx)
         _state.value = _state.value.copy(forceNormal = com.taocrypt.micmask.inject.MicInjector.forceNormal, rootMode = com.taocrypt.micmask.inject.MicInjector.rootMode,
             privMode = com.taocrypt.micmask.inject.MicInjector.privMode, privAvail = privAvail)
         // Toast 由 ViewModel 直接用系统 Toast 弹出：App 在后台（悬浮窗操作）时也能看到
@@ -572,6 +600,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         _state.value = _state.value.copy(importName = name)
                         val tmp = File(dir, "$name.part")
                         tmp.outputStream().use { input.copyTo(it, 1 shl 20) }
+                        // round7 N14：手动导入以前只按文件名认、不校验（一加 PLK110 导入了半截的 hubert_dyn8.onnx，之后每次 INVALID_PROTOBUF）
+                        if (name.endsWith(".onnx", true)) ModelCheck.onnxProblem(tmp)?.let { why ->
+                            val len = tmp.length(); tmp.delete()
+                            L.w("导入：$name 文件不完整或已损坏（$why，$len 字节），已丢弃")
+                            throw java.io.IOException(tr("{0} 文件不完整或已损坏，请从模型仓库重新下载", name))
+                        }
                         val dst = File(dir, name)
                         dst.delete()
                         if (!tmp.renameTo(dst)) throw java.io.IOException(tr("改名失败：{0}", name))
@@ -815,7 +849,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun stopAll() {
         statLiveEnd()
         stopSoundLocal(); stopPreview()
-        com.taocrypt.micmask.inject.MicInjector.stopLive()
+        // 用户停止：顺带清掉其他（孤儿）注入进程；没连上注入服务时（如 App 被清理后重开）结束所有注入进程
+        com.taocrypt.micmask.inject.MicInjector.stopLive(ctx)
         LiveService.stop(ctx)
         SpeakerSfx.stopSfx()
         _state.value = _state.value.copy(liveOn = false, liveMsg = tr("已停止"), sfxPlaying = null)
@@ -1095,21 +1130,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         })
     }
 
+    @Volatile private var lastStuckMs = 0L
     fun toggleLive() {
         val inj = com.taocrypt.micmask.inject.MicInjector
         // 传音接收正在注入时麦克风被它占用（MicInjector.liveOn 也是 true），不能当成「停止变声」处理
         if (com.taocrypt.micmask.link.LinkHub.rxInjecting && !_state.value.liveOn) {
+            L.w("UI 开始变声被拒：传音接收正在注入")
             _state.value = _state.value.copy(toast = tr("传音接收正在注入，请先在「传音」页关闭接收"))
             return
         }
         if (!inj.liveOn && !_state.value.liveOn && speakerMode()) {
+            L.w("UI 开始变声被拒：未授权 Shizuku / 外放录播模式")
             _state.value = _state.value.copy(toast = if (_state.value.liveMode == 2) tr("外放模式下声卡不可用（需要 Shizuku）") else tr("未授权 Shizuku：当前为录播模式，在变声页按住按钮录一句"))
             return
         }
         if (inj.liveOn || _state.value.liveOn) {
             statLiveEnd()
             stopSoundLocal()
-            inj.stopLive()
+            inj.stopLive(ctx)
             // 推理在 shell 进程，随 DISARM 停止
             LiveService.stop(ctx)
             _state.value = _state.value.copy(liveOn = false, liveMsg = tr("已停止"))
@@ -1139,6 +1177,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (_state.value.liveAi) {
             if (!LiveRvc.modelPresent(ctx)) {
+                L.w("开始 AI 变声：缺流式合成器模型（没有可用音色），不启动")   // round7 N14：拒绝启动也落日志
                 _state.value = _state.value.copy(liveOn = false, liveMsg = tr("缺流式合成器模型，请先在模型页下载或导入实时模型包"))
                 return
             }
@@ -1152,9 +1191,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             statLiveStart()
         } else {
             LiveService.onStop = { stopAll() }
-            LiveService.notifyOnly(ctx)
+            // round7 N12：等注入真正进入 LIVE 再挂前台通知。以前先 notifyOnly，注入几毫秒内失败（目标选了系统电话等）→
+            // 服务还没 startForeground 就被 stop，Android 12+ 抛 ForegroundServiceDidNotStartInTimeException 闪退
+            var fgDone = false
+            // round7 N13：普通变声半音 0 且没开音效 = 原声（用户以为「没效果」），开始时提示一次并落日志
+            val fxNow = activeFx()
+            if (_state.value.liveMode == 1 && _state.value.liveSemis == 0f && fxNow.contentEquals(FxChain.neutral().also { it[FxChain.P_OUT] = fxNow[FxChain.P_OUT] })) {
+                L.i("UI 普通变声：半音 0 且没开音效，输出就是原声")
+                _state.value = _state.value.copy(toast = tr("半音为 0 且没开音效：声音不会变化"))
+            }
             inj.startLive(ctx, liveTarget(), _state.value.liveSemis,
-                src, external = false, status = cb)
+                src, external = false) { msg ->
+                if (!fgDone && inj.liveOn) { fgDone = true; android.os.Handler(android.os.Looper.getMainLooper()).post { LiveService.notifyOnly(ctx) } }
+                cb(msg)
+            }
         }
         viewModelScope.launch {
             repeat(60) { if (inj.liveOn) { kotlinx.coroutines.delay(600); inj.setFx(activeFx()); return@launch }; kotlinx.coroutines.delay(250) }
@@ -1575,8 +1625,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         L.i("AI 高级参数：档位=$tier 门限=${gate}dB 线程=$feat/$syn")
     }
     /** 滑杆松手 / 选项点下后推给运行中的引擎 */
+    /** round7 R1：800 ms 防抖。连点档位 / 连拖线程滑杆只推最后一次，避免注入进程 1–2 s 内连续重载模型 */
+    @Volatile private var tuneJob: kotlinx.coroutines.Job? = null
     fun commitAiTune() {
-        if (_state.value.liveOn && _state.value.liveMode == 0) Thread { com.taocrypt.micmask.inject.MicInjector.pushTune() }.start()
+        if (!(_state.value.liveOn && _state.value.liveMode == 0)) return
+        tuneJob?.cancel()
+        tuneJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(800)
+            if (_state.value.liveOn && _state.value.liveMode == 0) Thread { com.taocrypt.micmask.inject.MicInjector.pushTune() }.start()
+        }
     }
     /** 软件回声消除（WebRTC AEC3）0=关 1=开；默认关。变声中改了即推给 shell（AI / 普通变声都生效） */
     /** 通话时自动重新接管（默认开）：进入通话后迟迟看不到目标应用录音时，撤掉注入让它先开麦再接管 */
@@ -1603,7 +1660,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putInt("ai_mic", n).apply()
         com.taocrypt.micmask.inject.MicInjector.tuneMic = n
         L.i("输入麦克风 → ${listOf("自动", "机身麦", "耳机麦", "蓝牙耳机")[n]}" + if (n == 3) "（已连接的蓝牙耳机麦：${btInputNames().ifEmpty { "无" }}）" else "")
+        // round7 N9：注入进程只为传音（接收注入 / 发送取点）在跑时也下发；App 自己录音的传音发送下次开麦生效
         if (_state.value.liveOn) Thread { com.taocrypt.micmask.inject.MicInjector.pushTune() }.start()
+        else Thread { com.taocrypt.micmask.inject.MicInjector.pushTuneIfAlive() }.start()
     }
     /** 当前能看到的蓝牙耳机输入（SCO / LE Audio），给设置页提示用 */
     fun btInputNames(): String = runCatching {
@@ -1771,6 +1830,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(sfxBusy = "", toast = r.fold({ tr("已导出到 {0}", it) }, { L.e("mim3 导出失败", it); tr("导出失败：{0}", it.message) }))
         }
     }
+    /** 兜底：退出后仍在变声、停不下来时，结束所有注入进程（含卡死、孤儿的），真麦克风随之还原 */
+    fun forceStopInjectors() {
+        stopAll()
+        _state.value = _state.value.copy(toast = tr("正在结束注入进程…"))
+        viewModelScope.launch {
+            val r = kotlinx.coroutines.withContext(Dispatchers.IO) { runCatching { com.taocrypt.micmask.inject.MicInjector.forceKillAll(ctx) } }
+            _state.value = _state.value.copy(toast = r.getOrElse { L.e("强制停止注入进程失败", it); tr("操作失败：{0}", it.message) })
+        }
+    }
+
     /** 一键还原：把被设成 ignore/deny 的 PLAY_AUDIO 改回 allow，并清掉残留注入进程 */
     fun repairAudio() {
         if (_state.value.sfxBusy.isNotEmpty()) return

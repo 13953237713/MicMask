@@ -16,12 +16,25 @@ object PhaseLock {
     const val INPUT = "ph0"
     private class F(val num: Int, val wire: Int, val start: Int, val end: Int, val vs: Int, val ve: Int)
 
-    private fun varint(b: ByteArray, p0: Int): Pair<Long, Int> {
+    /** round7 N2：模型改为 mmap（堆外）读取，不再整个 readBytes 进 Java 堆（vivo V2425A 每次约 38 MB，堆满后反复 OOM） */
+    private class B(val bb: java.nio.ByteBuffer) {
+        operator fun get(i: Int): Byte = bb.get(i)
+        val size get() = bb.limit()
+        fun bytes(from: Int, to: Int): ByteArray { val a = ByteArray(to - from); val d = bb.duplicate(); d.position(from); d.get(a); return a }
+        /** 把 [from, to) 原样写出（按 1 MB 分段，不整段拷进堆） */
+        fun copy(o: OutputStream, from: Int, to: Int) {
+            val tmp = ByteArray(minOf(1 shl 20, maxOf(0, to - from)))
+            val d = bb.duplicate(); d.position(from)
+            var left = to - from
+            while (left > 0) { val k = minOf(left, tmp.size); d.get(tmp, 0, k); o.write(tmp, 0, k); left -= k }
+        }
+    }
+    private fun varint(b: B, p0: Int): Pair<Long, Int> {
         var p = p0; var r = 0L; var sh = 0
         while (true) { val x = b[p++].toInt() and 0xff; r = r or ((x and 0x7f).toLong() shl sh); if (x < 0x80) break; sh += 7 }
         return r to p
     }
-    private fun fields(b: ByteArray, from: Int, to: Int): List<F> {
+    private fun fields(b: B, from: Int, to: Int): List<F> {
         val out = ArrayList<F>(); var p = from
         while (p < to) {
             val s = p; val (tag, p1) = varint(b, p); p = p1
@@ -36,7 +49,7 @@ object PhaseLock {
         }
         return out
     }
-    private fun str(b: ByteArray, f: F) = String(b, f.vs, f.ve - f.vs, Charsets.UTF_8)
+    private fun str(b: B, f: F) = String(b.bytes(f.vs, f.ve), Charsets.UTF_8)
     private fun wv(o: OutputStream, v: Long) { var x = v; while (x and 0x7fL.inv() != 0L) { o.write(((x and 0x7f) or 0x80).toInt()); x = x ushr 7 }; o.write(x.toInt()) }
     private fun wb(o: OutputStream, num: Int, b: ByteArray) { wv(o, (num shl 3 or 2).toLong()); wv(o, b.size.toLong()); o.write(b) }
     private fun wi(o: OutputStream, num: Int, v: Long) { wv(o, (num shl 3).toLong()); wv(o, v) }
@@ -51,20 +64,28 @@ object PhaseLock {
         return msg { wb(it, 1, INPUT.toByteArray()); wb(it, 2, type) }
     }
 
+    /** 本进程里改写时内存不足过的模型（同一进程内不再反复尝试，vivo 日志里一分钟内重试十几次、每次都 OOM） */
+    private val oomFailed = java.util.Collections.synchronizedSet(HashSet<String>())
+
     fun prepare(model: File): File? {
         if (model.name.endsWith(".pl.onnx")) return model
         val dst = File(model.parentFile, model.name.removeSuffix(".onnx") + ".pl.onnx")
         val no = File(model.parentFile, model.name + ".nopl")
         if (no.isFile && no.readText() == "${model.length()}@${model.lastModified()}") return null
         if (dst.isFile && dst.lastModified() >= model.lastModified()) return dst
+        val key = "${model.absolutePath}@${model.length()}@${model.lastModified()}"
+        if (key in oomFailed) return null
         return try {
             if (rewrite(model, dst)) { L.i("相位锁定：已改写 ${model.name}"); dst }
             else { runCatching { no.writeText("${model.length()}@${model.lastModified()}") }; L.w("相位锁定：${model.name} 没有可改写的正弦激励，照常"); null }
+        } catch (oom: OutOfMemoryError) {
+            oomFailed += key; dst.delete()
+            L.w("相位锁定：改写 ${model.name} 时内存不足，本进程不再尝试，照常用原模型"); null
         } catch (t: Throwable) { L.e("相位锁定改写 ${model.name} 失败", t); dst.delete(); null }
     }
 
     private fun rewrite(src: File, dst: File): Boolean {
-        val b = src.readBytes()
+        val b = java.io.RandomAccessFile(src, "r").use { B(it.channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, it.length())) }
         val top = fields(b, 0, b.size)
         val gf = top.firstOrNull { it.num == 7 && it.wire == 2 } ?: return false
         val gfs = fields(b, gf.vs, gf.ve)
@@ -84,18 +105,19 @@ object PhaseLock {
         }
         val an = addNode ?: return false
         val newNode = msg { o ->
-            for (x in fields(b, an.vs, an.ve)) if (x.num == 1 && str(b, x) == sc) wb(o, 1, INPUT.toByteArray()) else o.write(b, x.start, x.end - x.start)
+            for (x in fields(b, an.vs, an.ve)) if (x.num == 1 && str(b, x) == sc) wb(o, 1, INPUT.toByteArray()) else o.write(b.bytes(x.start, x.end))
         }
-        val graph = msg { o ->
-            var inputAdded = false
-            for (f in gfs) {
-                if (f === an) { wb(o, 1, newNode); continue }
-                o.write(b, f.start, f.end - f.start)
-            }
-            if (!inputAdded) { wb(o, 11, inputInfo()); inputAdded = true }
-        }
+        // 新 GraphProto 的长度：原长 − 原 Add 节点字段 + 新节点字段 + 新输入字段（权重等原样流式拷贝，不在堆里拼整个图）
+        val nodeField = msg { wb(it, 1, newNode) }
+        val inField = msg { wb(it, 11, inputInfo()) }
+        val glen = (gf.ve - gf.vs).toLong() - (an.end - an.start) + nodeField.size + inField.size
         BufferedOutputStream(FileOutputStream(dst), 1 shl 20).use { o ->
-            for (f in top) if (f === gf) wb(o, 7, graph) else o.write(b, f.start, f.end - f.start)
+            for (f in top) {
+                if (f !== gf) { b.copy(o, f.start, f.end); continue }
+                wv(o, (7 shl 3 or 2).toLong()); wv(o, glen)
+                for (g in gfs) if (g === an) o.write(nodeField) else b.copy(o, g.start, g.end)
+                o.write(inField)
+            }
         }
         return true
     }

@@ -267,6 +267,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var indexRate = 0.3f
     @Volatile private var index: micmask.core.FaissIvfIndex? = null
     @Volatile private var idxMs = 0L
+    /** round7 N16：性能测试摘要里写明 NPU HuBERT 本机不支持 */
+    @Volatile private var hubNpuNote = ""
     /** 推理线程绑大核（高级设置，默认开） */
     @Volatile var pinBig = true
     /** 声码器：0=自动（本机实测选最快：ORT 整图 / NEON fp16 / NPU）1=ORT 整图 2=NEON fp16（支持就用）3=骁龙 NPU（可用就用） */
@@ -390,9 +392,19 @@ class LiveRvc(private val open0: (String) -> Any?) {
             onLog("加载 $label …")
             val f = need(n); val t = System.nanoTime()
             val th = curTh
-            val sess = when (f) {
-                is File -> OrtLoad.create(env, f) { opts(th) }
-                else -> env.createSession(f.toString(), o)
+            val sess = try {
+                when (f) {
+                    is File -> OrtLoad.create(env, f) { opts(th) }
+                    else -> env.createSession(f.toString(), o)
+                }
+            } catch (e: Throwable) {
+                // round7 N14：文件损坏 → 本地这份改名 .bad（不再反复加载坏文件；App 下次送模型会重新拷），报可读原因
+                if (f is File && (OrtLoad.corrupt(e) || e.message.orEmpty().startsWith("模型文件损坏"))) {
+                    runCatching { f.renameTo(File(f.path + ".bad")) }
+                    L.w("live 模型文件损坏，已改名 ${f.name}.bad：$n")
+                    throw IllegalStateException(OrtLoad.corruptMsg(n))
+                }
+                throw e
             }
             val mb = when (f) { is File -> f.length(); else -> 0L } shr 20
             L.i("live 加载 $n ${mb}MB 用时 ${(System.nanoTime() - t) / 1_000_000}ms 输入=${sess.inputInfo.map { (k, v) -> k + (v.info as? TensorInfo)?.shape?.contentToString() }}")
@@ -481,6 +493,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         netG = load("流式合成器", pick.name)
         curName = pick.name
         emb = embOf(netG!!)
+        index = null   // round7 N2：先放掉旧索引（约 30 MB）再读新的，避免两份同时在堆里
         index = (open(ModelStore.LIVE_INDEX) as? java.io.File)?.let { f ->
             runCatching { micmask.core.FaissIvfIndex.load(f) }.onFailure { L.e("live 检索索引加载失败", it) }.getOrNull()
         }?.takeIf { ix -> (ix.d == emb).also { if (!it) L.w("live 检索索引维度 ${ix.d} 与模型 $emb 不符，忽略") } }
@@ -491,6 +504,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             o = opts(effF); curTh = effF; hubert = load("HuBERT", ModelStore.HUBERT); o = opts(effS); curTh = effS
         }
         checkHubert()
+        hubNpuNote = ""
         if (hubWant && !hubertNpu) runCatching { featMs = tryNpuHubert(featMs) }.onFailure { L.e("live NPU HuBERT 失败，留在 CPU", it) }
         LEN = runNetG(phFor(netG!!), pi, pf).size / UPP
         CUT = if (tier == 3 && LEN == 35) 5 else 0
@@ -528,7 +542,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             f.writeText((listOf(listOf(key, pick.name, "${pick.ms}", "$LEN")) + old).take(16).flatten().joinToString("\n"))
         }
         val tier = if (BLOCK <= 25) "高级" else if (BLOCK <= 30) "标准" else "省电"
-        benchSummary = (if (compatOf(netG!!) != null) "兼容模式·" else "") + "${tier}档：每步 ${BLOCK * 10}ms · 特征 ${featMs}ms · 合成 ${synMs}ms · 负载 ${"%.0f".format((if (serial) synMs + featMs else maxOf(synMs, featMs)) * 100.0 / (BLOCK * 10))}%${if (serial) " · 串行" else ""}$vocNote"
+        benchSummary = (if (compatOf(netG!!) != null) "兼容模式·" else "") + "${tier}档：每步 ${BLOCK * 10}ms · 特征 ${featMs}ms · 合成 ${synMs}ms · 负载 ${"%.0f".format((if (serial) synMs + featMs else maxOf(synMs, featMs)) * 100.0 / (BLOCK * 10))}%${if (serial) " · 串行" else ""}$vocNote${if (hubNpuNote.isNotEmpty()) " · $hubNpuNote" else ""}"
         L.i("live 选用 ${pick.name} → $benchSummary")
         // phone15：第三段 fail = 有拆分通路（NPU/NEON）不是「更慢」而是「试跑出错」（如 QNN 6031/6033，NPU 被占用或上下文没释放）。
         // 性能测试据此不把「ORT 整图」钉死成用户设置（11-28 21:42 就是这样被钉成 ORT，之后一直没用上 NPU 声码器）
@@ -844,7 +858,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         while (inflight.get() > 0 && System.nanoTime() - t0 < 1_500_000_000L) Thread.sleep(5)
         runCatching { synExec.submit { runCatching { voc?.close() }; voc = null; runCatching { netG?.close() }; netG = null }.get(2, java.util.concurrent.TimeUnit.SECONDS) }
             .onFailure { runCatching { voc?.close() }; voc = null; runCatching { netG?.close() }; netG = null }
-        curName = null; noB50Logged = false
+        curName = null; noB50Logged = false; index = null
         L.i("live 换音色：保留特征模型，只重载合成器")
     }
 
@@ -854,6 +868,18 @@ class LiveRvc(private val open0: (String) -> Any?) {
         featExec.shutdownNow(); synExec.shutdownNow(); spk.close()
         runCatching { hubert?.close() }; runCatching { rmvpe?.close() }; runCatching { voc?.close() }; runCatching { netG?.close() }
         hubert = null; rmvpe = null; voc = null; netG = null; hubertNpu = false
+        index = null   // round7 N2：引擎对象可能还被别处引用一会儿，大数组先放掉
+    }
+
+    /**
+     * round7 N2：注入进程 Java 堆吃紧时调用。丢掉检索索引（RVC v2 约 30 MB，之后按不检索推理，音色略「散」），
+     * 返回释放了什么（日志用）；推理照常运行。
+     */
+    fun trimMemory(): String {
+        val ix = index ?: return ""
+        index = null
+        L.w("live 内存吃紧：丢掉检索索引（${ix.ntotal} 条 × ${ix.d} 维），本次不再检索")
+        return "检索索引 ${ix.ntotal}×${ix.d}"
     }
 
     private fun pumpLoop() {
@@ -1145,7 +1171,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         if (!QnnVocoder.init(dir)) return featMs
         val cpu = hubert ?: return featMs
         val t = System.nanoTime()
-        val s = QnnHubert.open(env, dir, f, 16320, cpu, featOut()) ?: return featMs
+        val s = QnnHubert.open(env, dir, f, 16320, cpu, featOut()) ?: run { if (QnnHubert.knownBad(f) != null) hubNpuNote = "HuBERT NPU：本机不支持"; return featMs }
         val z = FloatArray(16320) { (Math.random().toFloat() - 0.5f) * 0.1f }
         var ms = 0L
         // phone15：试跑出错（如 QNN 6033）时必须关掉这个 QNN 会话再抛出。以前直接抛出、会话泄漏，HTP 资源不释放，
@@ -1153,7 +1179,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         try {
             QnnHubert.run(env, s, z, featOut())
             repeat(3) { val a = System.nanoTime(); QnnHubert.run(env, s, z, featOut()); ms += System.nanoTime() - a }
-        } catch (e: Throwable) { runCatching { s.close() }; throw e }
+        } catch (e: Throwable) { runCatching { s.close() }; QnnHubert.markBad(f, "试跑出错：${e.message ?: e.javaClass.simpleName}"); hubNpuNote = "HuBERT NPU：本机不支持"; throw e }
         ms /= 3_000_000
         L.i("live NPU HuBERT 就绪：${ms}ms（CPU ${hubMs}ms），用时 ${(System.nanoTime() - t) / 1_000_000}ms")
         if (hubMs > 0 && ms >= hubMs) { L.w("live NPU HuBERT 不比 CPU 快，不用"); s.close(); return featMs }

@@ -33,8 +33,8 @@ class InjectorService : Binder {
 
     private val ctx: Context?
 
-    constructor() : super() { ctx = null }
-    constructor(context: Context) : super() { ctx = context }
+    constructor() : super() { ctx = null; guardStart(null) }
+    constructor(context: Context) : super() { ctx = context; guardStart(context.packageName) }
     /**
      * 系统权限模式（[inApp]=true）：App 已是 priv-app、自带 MODIFY_AUDIO_ROUTING，服务直接在 App 进程里实例化。
      * 与 shell 进程的差别只在：模型目录改到 App 私有目录、不 System.exit、不接管 App 日志、本机试听不把自己设成目标。
@@ -128,6 +128,20 @@ class InjectorService : Binder {
          */
         const val TX_SINK = 28
         const val SINK_MAGIC = 0x534E4B31
+        /**
+         * 注入进程看门狗（2.1.1 exitstuck）：op(int)
+         *  1 = HELLO：appPid(int) + appToken(StrongBinder) → 回 [GUARD_MAGIC] pid(int)。服务记下 App 主进程，linkToDeath 它的 token，
+         *      之后 App 进程消失 / binder 死亡 / 持续无心跳（任何来自 App 的事务都算心跳）时自动注销注入、还原并自杀；
+         *  2 = EXIT：why(String) → 回 [GUARD_MAGIC] pid(int)，随后注销注入、还原并结束本进程（「强制停止注入进程」用）；
+         *  3 = PID → 回 [GUARD_MAGIC] pid(int)。
+         * 旧服务不认识这个事务码，应答为空，App 读到 magic 不对即按旧版处理。
+         */
+        const val TX_GUARD = 29
+        const val GUARD_MAGIC = 0x47524431
+        /** 注入中（已注册注入）连续这么久没有任何来自 App 的事务 → 视为 App 已不再管理本进程，撤掉注入还原真麦 */
+        const val GUARD_BEAT_ARMED_MS = 20_000L
+        /** 空闲时这么久没有 App 事务、App 进程又没被冻结 → 视为孤儿进程，退出（App 连着时每秒拉日志，不会触发） */
+        const val GUARD_BEAT_IDLE_MS = 180_000L
         /** 实时变声写注入轨道单次最多等这么久（alpha.4 小米实测正常阻塞写 p50≈45ms、偶发 ≤ 340ms） */
         const val WRITE_WAIT_MS = 400L
         /** 已判定卡住后每次写只等这么久，主循环继续按麦克风节拍跑 */
@@ -155,6 +169,10 @@ class InjectorService : Binder {
          * 撤了反而会让它开麦的那一段录到原声（old-dy 日志：撤掉 1.0–1.7 s，期间抖音已开麦）
          */
         const val CALL_WAIT_SELF_S = 5
+        /** round7 N4：开局无障碍录音电平检查窗口（有信号的秒数）、偏低阈值、自动增益目标 */
+        const val PRE_LVL_SECS = 5
+        const val PRE_LOW_DB = -40f
+        const val PRE_AGC_TARGET_DB = -30f
         /** 已知会自己开麦的应用（按住说话）：首次就不撤注入；其余靠运行中学习（见 selfOpeners） */
         val SELF_OPEN_SEED = setOf("com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite", "com.ss.android.ugc.live")
     }
@@ -201,6 +219,8 @@ class InjectorService : Binder {
         // ⚠️ 必须清掉调用方身份：否则 AudioPolicy 内部 checkCallingOrSelfPermission 查的是
         // App 的 uid（没有 MODIFY_AUDIO_ROUTING），createAudioTrackSource 会直接返回 null。
         callingUidNow = Binder.getCallingUid()
+        // 看门狗心跳：App 的任何事务都算（App 连着时 shell-log 线程每秒拉一次日志）；Shizuku 自己（uid 2000/0）的事务不算
+        if (if (guardAppUid >= 0) callingUidNow == guardAppUid else callingUidNow >= Process.FIRST_APPLICATION_UID) lastBeatMs = android.os.SystemClock.elapsedRealtime()
         val ident = Binder.clearCallingIdentity()
         try { return transactInner(code, data, reply, flags) } finally { Binder.restoreCallingIdentity(ident) }
     }
@@ -212,8 +232,42 @@ class InjectorService : Binder {
                 TX_DESTROY -> {
                     // 系统权限模式服务在 App 进程里：只停注入，不能退出进程
                     if (inApp) { disarm("destroy"); reply?.writeNoException(); return true }
-                    disarm("destroy")
-                    System.exit(0)
+                    // Shizuku 销毁用户服务（App 进程没了等）：先注销注入、还原，再 SIGKILL 自己。
+                    // 不再用 System.exit：它会跑 atexit / 静态析构，ORT 线程池等还在跑时可能卡住，进程半死不活、注入还在（exitstuck）
+                    guardExit("Shizuku 销毁用户服务（TX_DESTROY）")
+                    return true
+                }
+                TX_GUARD -> {
+                    val op = data.readInt()
+                    reply?.writeNoException()
+                    reply?.writeInt(GUARD_MAGIC)
+                    reply?.writeInt(Process.myPid())
+                    when (op) {
+                        1 -> {
+                            val pid = data.readInt()
+                            val tok = runCatching { data.readStrongBinder() }.getOrNull()
+                            if (!inApp) {
+                                guardAppUid = callerUid
+                                // 本进程看不到 App 的 /proc（如 su 2000 降权后没有 readproc 组、hidepid=2）：不按进程存在判断，只靠令牌死亡与心跳
+                                val visible = InjectorGuard.appAlive(pid, ctx?.packageName ?: "com.taocrypt.micmask")
+                                if (!visible) slog('W', "看门狗：看不到 App 进程 /proc/$pid（权限或 hidepid），改为只靠令牌死亡与心跳判断")
+                                guardAppPid = if (visible) pid else 0
+                                lastBeatMs = android.os.SystemClock.elapsedRealtime()
+                                if (tok != null && tok !== guardToken) {
+                                    guardToken = tok
+                                    runCatching { tok.linkToDeath({ guardExit("App 进程没了（App 令牌 binder 死亡，pid=$pid）") }, 0) }
+                                        .onFailure { guardExit("App 进程没了（登记时令牌已失效，pid=$pid）") }
+                                }
+                                slog('I', "看门狗：App pid=$pid uid=$callerUid 已登记（本注入进程 pid=${Process.myPid()}）")
+                            }
+                        }
+                        2 -> {
+                            val why = data.readString().orEmpty().ifEmpty { "App 请求" }
+                            if (inApp) disarm("guard-exit: $why")
+                            else Thread({ runCatching { Thread.sleep(50) }; guardExit(why) }, "guard-exit").start()   // 先让应答回去
+                        }
+                    }
+                    return true
                 }
                 TX_PING -> {
                     if (Process.myUid() == 0 && !rootProbed) { rootProbed = true; Thread { rootProbe { slog('I', it) } }.start() }
@@ -390,14 +444,32 @@ class InjectorService : Binder {
                     return true
                 }
                 TX_LIVE_BENCH -> {
-                    if (data.dataAvail() >= 16 && readTune(data)) engine?.let { it.release(); engine = null }   // 线程/档位变了：连特征模型一起按新线程数重建
-                    val r = runCatching {
-                        val e = ensureEngine()
-                        synthDirty = false
-                        e.load({ msg -> engineState = msg }, force = true)
-                        engineState = ""
-                        e.benchSummary + (if (e.benchCfg.isNotEmpty()) "§" + e.benchCfg else "")
-                    }.getOrElse { slog('E', "性能测试失败", it); "失败：" + describe(it) }
+                    val retune = data.dataAvail() >= 16 && readTune(data)
+                    // round7 N2：性能测试和推理启动 / 重载串行（engineLock）。以前在 binder 线程里直接 load，和 engine-start 并发，
+                    // 连续测 6 组线程 / 声码器组合时旧引擎的大数组（检索索引、声码器拆分）还被引用着就又建新的，注入进程 Java 堆耗尽
+                    val my = ++startSeq
+                    val r = withEngineLock("性能测试") {
+                        val liveAi = running && liveExternal && liveRvcHere
+                        if (retune) engine?.let { it.release(); engine = null }   // 线程/档位变了：连特征模型一起按新线程数重建
+                        else engine?.stop()
+                        System.gc()
+                        slog('I', "性能测试开始：堆 ${heapLine()}${if (liveAi) "（AI 变声中：测完重启推理）" else ""}")
+                        val res = try {
+                            val e = ensureEngine()
+                            synthDirty = false
+                            e.load({ msg -> engineState = msg; engineProgress() }, force = true)
+                            engineState = ""
+                            e.benchSummary + (if (e.benchCfg.isNotEmpty()) "§" + e.benchCfg else "")
+                        } catch (oom: OutOfMemoryError) {
+                            engine?.let { e -> engine = null; runCatching { e.release() } }; engineState = ""
+                            System.gc()
+                            slog('E', "性能测试失败：注入进程内存不足（堆 ${heapLine()}），已释放推理引擎")
+                            "失败：内存不足，已释放模型（请停止变声后在设置里「强制停止注入进程」再测）"
+                        } catch (t: Throwable) { slog('E', "性能测试失败", t); "失败：" + describe(t) }
+                        slog('I', "性能测试结束：堆 ${heapLine()}")
+                        if (liveAi && running && my == startSeq) coldStart(my)
+                        res
+                    }
                     reply?.writeNoException()
                     reply?.writeString(r)
                     return true
@@ -475,11 +547,21 @@ class InjectorService : Binder {
                         slog('I', "高级参数变了，重新加载模型")
                         val wasRunning = running && liveExternal
                         val old = engine; engine = null
+                        val my = ++startSeq
                         Thread({
-                            runCatching { old?.stop() }
-                            runCatching { Thread.sleep(600) }   // 等在途推理结束再关会话
-                            runCatching { old?.release() }
-                            if (wasRunning) startEngine()
+                            // exitstuck：与 engine-start 串行（engineLock）。以前这里不加锁：上一次重载还在 load / 测速同一个引擎时，
+                            // 第二次调参数（拖线程滑块会连发）就把它 release 掉，ORT 会话被关在用着的线程手里（23:48:59 日志后注入进程死亡，推断为此）
+                            withEngineLock("重新加载模型") {
+                                runCatching { old?.stop() }
+                                runCatching { Thread.sleep(600) }   // 等在途推理结束再关会话
+                                runCatching { old?.release() }
+                                when {
+                                    !wasRunning -> {}
+                                    !running -> slog('I', "重新加载模型：变声已停止，不再启动推理")
+                                    my != startSeq -> slog('I', "重新加载模型：已被新的调整取代")
+                                    else -> coldStart(my)
+                                }
+                            }
                         }, "engine-retune").start()
                     }
                     reply?.writeNoException()
@@ -550,7 +632,8 @@ class InjectorService : Binder {
     @Synchronized
     private fun arm(uids: IntArray, auto: Boolean, tmo: Long, live: Boolean = false): String? {
         disarm("re-arm")
-        if (uids.any { it < 10000 }) return "目标 uid 无效：${uids.joinToString()}"
+        // round7 N12：系统应用（系统电话 com.android.phone uid 1001 等）不能被注入接管，给人话提示（App 侧已先过滤）
+        if (uids.any { it < 10000 }) return "目标里有系统应用（uid ${uids.filter { it < 10000 }.joinToString()}，如系统电话），不能变声：只支持微信、QQ、游戏等网络语音"
         if (Build.VERSION.SDK_INT < 29) return "需要 Android 10 及以上"
         // 进程内供音：不注册 AudioPolicy，也就不需要 MODIFY_AUDIO_ROUTING；共享通道打不开就回退 AudioPolicy（日志写原因）
         var shm = false
@@ -802,6 +885,9 @@ class InjectorService : Binder {
     @Volatile private var ownLoopLastNs = 0L
     /** 本次变声已确认：本机用源 7 时会和目标的源 7 共用一路通话输入、被一起路由进注入通道 → 本机不再用源 7 */
     @Volatile private var avoidVoip = false
+    /** round7 N5：非源 7 串道时已试过的本机录音源 / 全部试过仍串道（交给重新注册策略） */
+    private val micShareTried = java.util.Collections.synchronizedSet(LinkedHashSet<Int>())
+    @Volatile private var micShareGaveUp = false
     /** 曾在本机实测到上面的串道（落盘 voip_share.txt）：目标以源 7 开麦时提前把本机换掉源 7 */
     @Volatile private var voipShareLearned: Boolean? = null
     private fun voipShareKnown(): Boolean = voipShareLearned ?: runCatching { java.io.File(MODEL_DIR, "voip_share.txt").exists() }.getOrDefault(false).also { voipShareLearned = it }
@@ -824,10 +910,17 @@ class InjectorService : Binder {
     private fun swCtx(r: android.media.AudioRecord?): String =
         "本机静音=${ownSilenced(r)} 目标静音=${targetSilenced()} 音频模式=${modeName(runCatching { am?.mode ?: -9 }.getOrDefault(-9))} 本机设备=${runCatching { r?.routedDevice?.type }.getOrNull()} ${recDetail()}"
     /** 目标应用的录音源（去重）；看不到时空 */
+    /**
+     * round7 N8：运营商电话的通话录音（源 2/3/4 VOICE_UPLINK/DOWNLINK/CALL，或设备 TYPE_TELEPHONY=18，如小米录音机录电话）。
+     * 走基带，AudioPolicy 注入接管不了，不算变声目标（不触发开麦检测 / 通话接管 / 换源）
+     */
+    private fun telephonyRec(r: android.media.AudioRecordingConfiguration): Boolean =
+        r.clientAudioSource in 2..4 || runCatching { r.audioDevice?.type == 18 }.getOrDefault(false)
+
     private fun targetSources(): Set<Int> = runCatching {
         val list = am?.activeRecordingConfigurations ?: return emptySet()
         val gu = android.media.AudioRecordingConfiguration::class.java.getMethod("getClientUid")
-        list.filter { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && (scopeAll || u in targetUids) }
+        list.filter { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && (scopeAll || u in targetUids) && !telephonyRec(it) }
             .map { it.clientAudioSource }.toSet()
     }.getOrDefault(emptySet())
     @Volatile private var a11yKickLastNs = 0L
@@ -854,14 +947,14 @@ class InjectorService : Binder {
         val list = am?.activeRecordingConfigurations ?: return false
         val c = android.media.AudioRecordingConfiguration::class.java
         val gu = c.getMethod("getClientUid"); val gs = c.getMethod("isClientSilenced")
-        list.any { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && gs.invoke(it) == true }
+        list.any { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && gs.invoke(it) == true && !telephonyRec(it) }
     }.getOrDefault(false)
 
     /** 有别的应用（uid≥10000，非我们自己）正在录音 */
     private fun appRecording(): Boolean = runCatching {
         val list = am?.activeRecordingConfigurations ?: return false
         val gu = android.media.AudioRecordingConfiguration::class.java.getMethod("getClientUid")
-        list.any { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID }
+        list.any { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && !telephonyRec(it) }
     }.getOrDefault(false)
 
     /** 前台应用是变声目标时返回包名，否则 null。手动目标：uid 在目标列表；自动识别：第三方应用（非 MicMask、非系统界面/权限弹窗/桌面） */
@@ -1053,7 +1146,115 @@ class InjectorService : Binder {
         }.getOrDefault("?")
     }
 
+    // ------------------------------------------------------------ 看门狗（2.1.1 exitstuck）
+
+    @Volatile private var guardAppPid = -1
+    @Volatile private var guardAppUid = -1
+    @Volatile private var guardToken: android.os.IBinder? = null
+    @Volatile private var lastBeatMs = android.os.SystemClock.elapsedRealtime()
+    private val guardExiting = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * shell / root 注入进程启动时（构造函数里）调用：单例（清掉更早的注入进程）、还原上一个进程可能遗留的无障碍 uid、起看门狗线程。
+     * 系统权限模式（服务在 App 进程里）不调用。
+     */
+    private fun guardStart(pkg0: String?) {
+        val pkg = pkg0 ?: "com.taocrypt.micmask"
+        slog('I', "注入进程启动：pid=${Process.myPid()} uid=${Process.myUid()}")
+        if (!InjectorGuard.acquire(pkg) { lv, m -> slog(lv, m) }) {
+            // 已有更新的注入进程：本进程还没注册任何注入，直接结束
+            Process.killProcess(Process.myPid())
+        }
+        // 上一个注入进程若被 SIGKILL / 崩溃，它登记的无障碍 uid 留在 audioserver 里（AudioPolicy 由系统随进程死亡注销，这个不会）。
+        // 没有 Context 时读不到系统的无障碍服务列表，不动（否则会把真正的无障碍服务也清掉）
+        if (pkg0 != null) runCatching { a11yBoost(false) }
+        liftHeapLimit()
+        Thread({ guardLoop(pkg) }, "injector-guard").apply { isDaemon = true; start() }
+    }
+
+    /**
+     * round7 N2：app_process 起的注入进程沿用 dalvik.vm.heapgrowthlimit（多为 256 MB）。vivo V2425A 导入多个音色 + 性能测试后
+     * Java 堆顶满（target footprint 268435456 = growth limit），PhaseLock / 声码器拆分 / 检索索引 / 最后 liveLoop 全部 OOM、变声停止。
+     * 和 largeHeap 应用一样解除 growth limit，上限放宽到 dalvik.vm.heapsize（多为 512 MB）。
+     */
+    private fun liftHeapLimit() {
+        val before = Runtime.getRuntime().maxMemory() shr 20
+        val r = runCatching {
+            hiddenApiOnce
+            val vm = Class.forName("dalvik.system.VMRuntime")
+            val rt = vm.getMethod("getRuntime").invoke(null)
+            vm.getMethod("clearGrowthLimit").invoke(rt)
+        }
+        slog('I', "Java 堆上限：${before}MB → ${Runtime.getRuntime().maxMemory() shr 20}MB" + (r.exceptionOrNull()?.let { "（解除 growth limit 失败：${describe(it)}）" } ?: "（已解除 growth limit）"))
+    }
+
+    /** 当前 Java 堆占用（日志用）：已用 / 上限 MB */
+    private fun heapLine(): String = Runtime.getRuntime().let { "${(it.totalMemory() - it.freeMemory()) shr 20}/${it.maxMemory() shr 20}MB" }
+
+    private fun guardLoop(pkg: String) {
+        var frozenLogged = false
+        var beatWarned = false
+        while (!guardExiting.get()) {
+            try { Thread.sleep(500) } catch (_: InterruptedException) { return }
+            try {
+                InjectorGuard.stopRequested()?.let { guardExit(it); return }
+                val pid = guardAppPid
+                if (pid < 0) continue   // App 还没登记（旧 App / 刚连上）：只响应停止请求
+                if (pid > 0 && !InjectorGuard.appAlive(pid, pkg)) { guardExit("App 进程已不在（pid=$pid，可能被一键清理 / 强行停止 / 崩溃）"); return }
+                val idle = android.os.SystemClock.elapsedRealtime() - lastBeatMs
+                val armed = running || policy != null || shmActive
+                if (idle < GUARD_BEAT_ARMED_MS) { beatWarned = false; frozenLogged = false; continue }
+                val frozen = if (pid > 0) InjectorGuard.appFrozen(pid, guardAppUid) else null
+                if (frozen == true) {
+                    if (!frozenLogged) { frozenLogged = true; slog('I', "看门狗：App 已 ${idle / 1000}s 没有事务，但它被系统冻结（缓存应用），先不处理") }
+                    continue
+                }
+                if (armed && !beatWarned) {
+                    beatWarned = true
+                    slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有任何事务（App 不再管理本进程？），撤掉注入、还原真麦")
+                    InjectorGuard.record("心跳超时 ${idle / 1000}s（App pid=$pid 仍在），已撤掉注入")
+                    guardCleanup("App 心跳超时")
+                } else if (!armed && idle >= GUARD_BEAT_IDLE_MS) {
+                    guardExit("空闲且 App ${idle / 1000}s 没有任何事务（孤儿注入进程）"); return
+                }
+            } catch (t: Throwable) { slog('W', "看门狗异常：${describe(t)}") }
+        }
+    }
+
+    /** 注销注入、还原无障碍 uid / 蓝牙通信设备；disarm 卡住（锁被占）时 1.5 s 后直接注销策略 */
+    private fun guardCleanup(why: String) {
+        val t = Thread({ runCatching { disarm("guard: $why") } }, "guard-disarm").apply { isDaemon = true; start() }
+        runCatching { t.join(1500) }
+        if (t.isAlive) {
+            slog('W', "看门狗：disarm 1.5 s 没完成（$why），直接注销注入策略")
+            running = false
+            runCatching { track?.stop() }; runCatching { track?.release() }
+            runCatching { if (shmActive) { ShmSink.close(); shmActive = false } }
+            runCatching { unregister() }
+        }
+        runCatching { if (a11yOn) a11yBoost(false) }
+        runCatching { btRestore("看门狗：$why") }
+    }
+
+    /**
+     * 注入进程自清理并结束：注销 AudioPolicy、还原，然后 SIGKILL 自己（不走 System.exit 的 atexit / 静态析构，避免卡在 ORT 线程池里）。
+     * App 可能已经不在，清理记录同时落文件（[InjectorGuard.LOG]），App 下次启动 / 连上时导入。
+     */
+    fun guardExit(why: String) {
+        if (inApp) { runCatching { disarm("guard: $why") }; return }
+        if (!guardExiting.compareAndSet(false, true)) return
+        val armed = running || policy != null || shmActive
+        slog('W', "注入进程自清理并退出：pid=${Process.myPid()} 原因=$why 注入中=$armed")
+        InjectorGuard.record("自清理并退出：$why；退出前注入中=$armed")
+        guardCleanup(why)
+        runCatching { engine?.stop() }
+        InjectorGuard.record("已注销注入并还原，结束进程")
+        System.out.flush()
+        Process.killProcess(Process.myPid())
+    }
+
     private fun slog(level: Char, msg: String, t: Throwable? = null) {
+        if (lockHolder === Thread.currentThread()) lockProgressNs = System.nanoTime()   // round7 R1：持锁线程有日志 = 有进展
         when (level) { 'E' -> Log.e(TAG, msg, t); 'W' -> Log.w(TAG, msg, t); else -> Log.i(TAG, msg) }
         val line = synchronized(logFmt) { logFmt.format(java.util.Date()) } + " $level [shell/${Thread.currentThread().name}] " + msg +
             (if (t != null) "\n" + Log.getStackTraceString(t) else "")
@@ -1089,6 +1290,59 @@ class InjectorService : Binder {
     @Volatile private var synthDirty = false
     private val engineLock = Any()
     @Volatile private var startSeq = 0
+    // ---- round7 R1 兜底：engineLock 持有监控。持锁超过 [ENGINE_STUCK_MS] 且这段时间持锁线程没有任何进展（日志 / 加载进度）
+    // → 记下 engine-* 等线程的调用栈、标记「推理加载卡住」（状态 stuck=1），App 据此自动重启注入进程；App 15 s 内没处理（旧 App）就自清理退出
+    @Volatile private var lockHolder: Thread? = null
+    @Volatile private var lockTag = ""
+    @Volatile private var lockSinceNs = 0L
+    @Volatile private var lockProgressNs = 0L
+    @Volatile private var engineStuck = false
+    @Volatile private var engineStuckNs = 0L
+    @Volatile private var lockWatch: Thread? = null
+    private val ENGINE_STUCK_MS = 30_000L
+
+    /** 拿 engineLock 跑 [body]，并登记持锁线程 / 起始时刻供卡死监控 */
+    private inline fun <T> withEngineLock(tag: String, body: () -> T): T = synchronized(engineLock) {
+        val now = System.nanoTime()
+        lockHolder = Thread.currentThread(); lockTag = tag; lockSinceNs = now; lockProgressNs = now
+        ensureLockWatch()
+        try { body() } finally { lockSinceNs = 0L; lockHolder = null; lockTag = "" }
+    }
+
+    private fun engineProgress() { if (lockHolder === Thread.currentThread()) lockProgressNs = System.nanoTime() }
+
+    private fun ensureLockWatch() {
+        if (lockWatch?.isAlive == true) return
+        lockWatch = Thread({
+            while (true) {
+                try { Thread.sleep(1000) } catch (_: InterruptedException) { return@Thread }
+                runCatching { lockWatchTick() }
+            }
+        }, "engine-lock-watch").apply { isDaemon = true; start() }
+    }
+
+    private fun lockWatchTick() {
+        val since = lockSinceNs
+        val now = System.nanoTime()
+        if (engineStuck) {
+            // 已标记：App 15 s 内没来重启（旧 App / App 被冻结）→ 本进程自清理退出，下次开始变声会起新的注入进程
+            if (!inApp && now - engineStuckNs > 15_000_000_000L) guardExit("推理加载卡住，App 15 s 内没有重启注入进程")
+            return
+        }
+        if (since == 0L) return
+        val held = (now - since) / 1_000_000; val idle = (now - lockProgressNs) / 1_000_000
+        if (held < ENGINE_STUCK_MS || idle < ENGINE_STUCK_MS) return
+        engineStuck = true; engineStuckNs = now
+        val h = lockHolder
+        val sb = StringBuilder()
+        runCatching {
+            Thread.getAllStackTraces().entries.filter { (t, _) -> t === h || t.name.startsWith("engine-") || t.name == "micmask-inject-pcm" || t.name.contains("live") }
+                .take(10).forEach { (t, st) -> sb.append("\n--- ${t.name} (${t.state})${if (t === h) " ← 持锁" else ""}"); st.take(28).forEach { sb.append("\n    at ").append(it) } }
+        }
+        slog('E', "推理加载卡住：engineLock 被 ${h?.name ?: "?"}（$lockTag）持有 ${held / 1000}s、${idle / 1000}s 没有进展，堆 ${heapLine()}；标记卡死，请 App 重启注入进程。调用栈：$sb")
+        engineState = "失败：推理加载卡住（${held / 1000}s），正在重启注入服务"
+        InjectorGuard.record("推理加载卡住 ${held / 1000}s（$lockTag），已标记 stuck")
+    }
 
     /** 只留最近用过的 8 个音色的合成器目录（连同里面的 .ortcache），并清掉旧版平铺在根目录的合成器 */
     private fun pruneSynthDirs() = runCatching {
@@ -1255,8 +1509,8 @@ class InjectorService : Binder {
         val my = ++startSeq
         Thread({
             // 串行：上一次启动（比如还在加载模型时就又切了音色）做完再开始，避免两个线程同时 load 同一个引擎
-            synchronized(engineLock) {
-                if (my != startSeq) return@synchronized
+            withEngineLock("启动推理") {
+                if (my != startSeq) return@withEngineLock
                 coldStart(my)
             }
         }, "engine-start").start()
@@ -1270,20 +1524,20 @@ class InjectorService : Binder {
         if (!inApp) com.taocrypt.micmask.L.sink = { lv, m -> slog(lv, m) }
         val my = ++startSeq
         Thread({
-            synchronized(engineLock) {
-                if (my != startSeq) return@synchronized
+            withEngineLock("热切换音色") {
+                if (my != startSeq) return@withEngineLock
                 val e = engine
-                if (!running) return@synchronized
+                if (!running) return@withEngineLock
                 val why = if (e == null || !e.isRunning || engineState != "运行") "推理没在运行"
                     else try {
                         runCatching { android.os.Process.setThreadPriority(-16) }
-                        e.hotSwap({ msg -> engineState = msg },
+                        e.hotSwap({ msg -> engineState = msg; engineProgress() },
                             onLive = { engineState = "运行"; engGen++; slog('I', "热切换音色：新音色已出声（引擎代数 $engGen）") },
                             stale = { my != startSeq || !running })
                     } catch (t: Throwable) { slog('E', "热切换音色异常", t); describe(t) }
-                if (why == null) { synthDirty = false; return@synchronized }
-                if (why.isEmpty()) { if (running && e?.isRunning == true) engineState = "运行"; return@synchronized }   // 被新的切换取代：旧音色还在跑
-                if (my != startSeq || !running) return@synchronized
+                if (why == null) { synthDirty = false; return@withEngineLock }
+                if (why.isEmpty()) { if (running && e?.isRunning == true) engineState = "运行"; return@withEngineLock }   // 被新的切换取代：旧音色还在跑
+                if (my != startSeq || !running) return@withEngineLock
                 slog('W', "热切换音色不可用（$why），改为停下重载：这段输出用静音平滑填充")
                 engine?.stop()
                 coldStart(my)
@@ -1307,7 +1561,7 @@ class InjectorService : Binder {
                 override fun push(pcm: ShortArray) { outRing.write(pcm, 0, pcm.size) }
             }
             engineState = "加载模型"
-            e.load({ msg -> engineState = msg })
+            e.load({ msg -> engineState = msg; engineProgress() })
             if (!running) { engineState = ""; return }
             if (my != startSeq) { slog('I', "推理启动被新的切换取代"); return }
             micRing.clear()
@@ -1663,13 +1917,41 @@ class InjectorService : Binder {
      * 实时链路：在 shell(uid 2000) 进程里录真麦 → 变调 → 写进注入通道。
      * 非 App uid 不受「后台 App 录音被静音」策略影响（inferred），所以 QQ/微信在前台录音时这里照样能拿到真麦。
      */
+    /** liveLoop0 因 Java 堆耗尽退出、要释放缓存后重开（不 disarm） */
+    @Volatile private var oomRestart = false
+
+    /**
+     * round7 N2：实时变声主循环外壳。主循环 OOM（vivo V2425A：堆顶满后 liveLoop 连 16 字节都分配不到，变声静默停止）时
+     * 先丢掉推理引擎的大块缓存（检索索引等）、GC，再重开一次录音 / 注入循环；第二次还 OOM 才停止，并给出明确提示。
+     */
     private fun liveLoop() {
+        var oomTries = 0
+        while (true) {
+            oomRestart = false
+            liveLoop0()
+            if (!oomRestart) return
+            if (!running) return
+            oomTries++
+            val freed = engine?.trimMemory().orEmpty()
+            System.gc()
+            if (oomTries > 1) {
+                lastError = "注入进程内存不足，变声已停止：请在设置里「强制停止注入进程」后重新开始"
+                micHint = lastError
+                slog('E', "实时变声主循环第 $oomTries 次内存不足（堆 ${heapLine()}），停止变声")
+                disarm("live-oom")
+                return
+            }
+            slog('W', "实时变声主循环内存不足：已释放推理缓存（${freed.ifEmpty { "无" }}），堆 ${heapLine()}，重开录音 / 注入循环")
+        }
+    }
+
+    private fun liveLoop0() {
         val c = shellCtx
         var rec: android.media.AudioRecord? = null
         var watchdog: Thread? = null
         try {
             resetLiveWrite()
-            avoidVoip = false; ownLoopReq = 0; ownLoopTries = 0; ownLoopLastNs = 0L
+            avoidVoip = false; ownLoopReq = 0; ownLoopTries = 0; ownLoopLastNs = 0L; micShareTried.clear(); micShareGaveUp = false
             val minBuf = android.media.AudioRecord.getMinBufferSize(SR,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val bufBytes = maxOf(minBuf, SR / 50 * 2 * 2)
@@ -1737,17 +2019,22 @@ class InjectorService : Binder {
                     android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, 26 /* TYPE_BLE_HEADSET（API 31） */)
                 (am ?: return@runCatching false).getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any { it.type in t }
             }.getOrDefault(false)
+            // round7 N8：只看网络通话（模式 3）。运营商电话（模式 2）不切录音源（小米录音机录电话时来回切源会干扰通话录音）
             fun echoRisk(): Boolean = runCatching {
                 val m = am?.mode
-                (m == android.media.AudioManager.MODE_IN_COMMUNICATION || m == android.media.AudioManager.MODE_IN_CALL) && !headsetOut()
+                m == android.media.AudioManager.MODE_IN_COMMUNICATION && !headsetOut()
             }.getOrDefault(false)
             var preOn = false; var preRevoked = false; var riskSec = 0; var safeSec = 0
+            // round7 N4：开局无障碍录音（源 6）的电平检查。小米等机型源 6 增益很低（块电平 p90 只有 -43~-46 dB，源 7 是 -19~-22），
+            // 说话大多低于 AI 静音门限（-60 dB）被当静音跳过。开局后有声的前 5 s 里峰值低于 -40 dB → 开自动增益（自适应，上限 +30 dB，带噪声门）
+            var preChkSec = -1; var prePeak = -200f; var preAgc = false
             /** 开局（或通话结束后）改无障碍录音 + 源 6，不重建录音（调用方负责） */
             fun preEnable(why: String): Boolean {
                 if (!a11yBoost(true)) return false
                 a11yPrevSrc = liveSource
                 slog('I', "$why：录音源 $liveSource → 6（无障碍录音）")
                 liveSource = 6; a11yChkSec = -1; preOn = true; preRevoked = false
+                preChkSec = 0; prePeak = -200f
                 a11yThread?.interrupt()
                 a11yThread = Thread({ try { while (true) { Thread.sleep(3000); a11yBoost(true, quiet = true) } } catch (_: InterruptedException) {} }, "a11y-keep").apply { isDaemon = true; start() }
                 return true
@@ -1769,7 +2056,7 @@ class InjectorService : Binder {
                 if (a11yOn) a11yBoost(false)
                 if (a11yPrevSrc >= 0) liveSource = a11yPrevSrc
                 a11yPrevSrc = -1; a11yFailed = false; a11yChkSec = -1; a11yIdle = 0; tgtSilSec = 0
-                preOn = false; preRevoked = false; riskSec = 0; safeSec = 0
+                preOn = false; preRevoked = false; riskSec = 0; safeSec = 0; preChkSec = -1; preAgc = false
                 runCatching { rec?.stop() }; runCatching { rec?.release() }; rec = null
                 runCatching { aec?.release() }; runCatching { ns?.release() }; aec = null; ns = null
                 micHint = ""; agc.stop()
@@ -1795,6 +2082,7 @@ class InjectorService : Binder {
                     // 目标开麦检测（只 AI 外部模式用）：放在看门狗线程（每 200 ms 一次），不在读麦/写出的主循环里做 binder 调用。
                     // 第一次只记基线：开始变声时目标已在录不算开麦
                     val rc = recCount()
+                    tgtRecNow = rc
                     if (liveExternal) {
                         if (tgtPrev == 0 && rc > 0) tgtOpenNs.set(System.nanoTime())
                     }
@@ -1808,7 +2096,8 @@ class InjectorService : Binder {
                     // phone15：注入串道检测（目标在录时每 200 ms 查一次路由，异常就快速重新接管）
                     if (rc > 0) {
                         val m1 = runCatching { am?.mode ?: -9 }.getOrDefault(-9)
-                        routeCheck(m1 == AudioManager.MODE_IN_COMMUNICATION || m1 == AudioManager.MODE_IN_CALL, curRec)
+                        // round7 N8：运营商电话（模式 2）走基带，不做串道检测 / 快速重新接管
+                        if (m1 != AudioManager.MODE_IN_CALL) routeCheck(m1 == AudioManager.MODE_IN_COMMUNICATION, curRec)
                     }
                     val r = curRec ?: continue
                     // 中途插拔耳机：每 1 s 按「输入麦克风」设置重选一次，变了就改录音的首选设备（不重建录音）
@@ -1839,7 +2128,9 @@ class InjectorService : Binder {
                     // 2.1.1-alpha.6：读不到 ≠ 写不出。注入写出（或重建注入轨道）正卡着时，主循环根本没去读麦克风，
                     // 这时停录音没用（alpha.4 进游戏后 writeMax=38897ms，看门狗误报 64 次）：只记一次，不停/重建录音
                     val wb = outBusySinceNs
-                    if (wb != 0L && nowW - wb > 500_000_000L) {
+                    if (wb != 0L && nowW - wb > 500_000_000L && rc == 0) {
+                        lastReadNs = nowW   // round7 N11：目标没在录，注入没被取是正常空闲：不报卡住、不停录音
+                    } else if (wb != 0L && nowW - wb > 500_000_000L) {
                         if (!wdWriteLogged) {
                             wdWriteLogged = true
                             slog('W', "看门狗：注入写出卡住 ${(nowW - wb) / 1_000_000}ms（不是麦克风问题，不停/重建录音）${audioSnapshot()}")
@@ -2006,7 +2297,7 @@ class InjectorService : Binder {
             var joinNext = false
             val tapBuf = ShortArray(hop)
             var statT = System.nanoTime(); var rdMax = 0L; var wrMax = 0L; var obMin = Int.MAX_VALUE; var obMax = 0
-            var lastUnder = 0L; var lastRec = -1
+            var lastUnder = 0L; var lastRec = -1; var liveDrop0 = liveDropSamples
             // 输出积压裁剪（alpha.9）：当前 1 s 窗口内 / 上一个完整窗口的输出缓冲最小值（-1 = 还没有完整窗口）
             var trimWinMin = Int.MAX_VALUE; var trimLastMin = -1; var trimWinT = System.nanoTime()
             var primed = false
@@ -2016,6 +2307,31 @@ class InjectorService : Binder {
             /** 单调时钟节拍：下一帧（10 ms）应处理的时刻；0 = 未起拍 */
             var clkNext = 0L
             val hopNs = 10_000_000L
+            // ---- round7 N6：传音接收的测量 + 连续追速 + 断流舒适噪声
+            val rxRate = RxRateTracker(outRing, SR)
+            var rxEverPrimed = false
+            var rxResync = 0; var rxResyncSec = 0; var rxSkipNs = 0L          // 单调时钟「重新起拍」次数 / 跳过的时长（仅接收）
+            var rxMinT = System.nanoTime(); var rxMinFrames = 0L; var rxMinDrop0 = liveDropSamples; var rxMinUnder0 = underruns
+            var rxMinResync = 0; var rxMinSkipNs = 0L; var rxMinTrimS = 0L; var rxTrimS = 0L
+            var cnFloorDb = -60f; var cnLp = 0f; var cnSamples = 0L; var cnRun = 0
+            val cnRnd = java.util.Random(11)
+            /** round7 N13：每秒统计（AI / 普通 / 传音共用）：live/s、目标录音数变化、供音状态 */
+            fun secStat(now: Long) {
+                val rc = recCount()
+                val rs = if (liveExternal && linkRx) rxRate.takeStats() else null
+                slog('M', (if (liveExternal) "live/s" else "live/s(普通)") + " mic=${"%.0f".format(liveLevelDb)}dB readMax=${rdMax / 1_000_000}ms writeMax=${wrMax / 1_000_000}ms " +
+                    (if (liveExternal) "outBuf=${obMin * 1000 / SR}~${obMax * 1000 / SR}ms 断流+${underruns - lastUnder} 积压mic=${micRing.size() * 1000 / SR}ms " else "半音=$liveSemis ") +
+                    "目标在录=$rc" + (if (rec == null) " 本机麦=关（仅接收）" else "") +
+                    // alpha.18：mic= 是这一刻 10 ms 的快照（源 7 字间降噪常为 -120），micPk= 是上一整秒的原始峰值；src= 本机录音源；增益= 自动增益（开着才有）
+                    (if (rec != null) " micPk=${lvlHist.lastOrNull()?.let { "%.0f".format(it) } ?: "?"}dB src=$liveSource" + (if (agc.enabled) " 增益=+${"%.0f".format(agc.gainNowDb())}dB" else "") else "") +
+                    // round7 N6：传音接收 追速=本秒平均读取速率（1.000 = 不变速，>1 = 追积压）、起拍+N = 本秒单调时钟重新起拍次数
+                    (if (rs != null) " 追速=${"%.3f".format(rs.first)} 起拍+$rxResyncSec" else "") +
+                    (if (liveDropSamples != liveDrop0) " 写不进=${(liveDropSamples - liveDrop0) * 1000 / SR}ms" else ""))
+                rxResyncSec = 0; liveDrop0 = liveDropSamples
+                if (rc != lastRec) { slog('I', "目标录音数 $lastRec → $rc ${recDetail()}"); lastRec = rc }
+                if (shmActive) shmReport(rc)
+                statT = now; rdMax = 0; wrMax = 0; obMin = Int.MAX_VALUE; obMax = 0; lastUnder = underruns
+            }
             while (running) {
                 // ---- 传音：按「仅接收 / 双向」开关本机麦（发送取点 = 真麦 在 TX_LIVE_START 之后才由 App 打开，所以要在循环里跟）
                 if (liveExternal && linkRx) {
@@ -2046,6 +2362,21 @@ class InjectorService : Binder {
                         if (!rebuildRec("本机录音串进注入通道")) return
                         continue
                     }
+                    if (rec != null && olr == 3) {
+                        micShareTried += liveSource
+                        val next = intArrayOf(android.media.MediaRecorder.AudioSource.UNPROCESSED, android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                            .firstOrNull { it != liveSource && it !in micShareTried && !(it == android.media.MediaRecorder.AudioSource.UNPROCESSED && Build.VERSION.SDK_INT < 24) }
+                        if (next != null) {
+                            slog('W', "换源[串进注入通道]：本机录音（源 $liveSource${if (recCompat) "，兼容录音" else ""}）被路由进注入通道（与目标共用输入，录到的是自己的输出），" +
+                                "只重建本机录音：录音源 $liveSource → $next（指定机身麦），不重新注册注入策略（第 $ownLoopTries 次）；${swCtx(rec)}")
+                            micHint = "本机录音被路由进注入通道，已换录音方式"
+                            liveSource = next
+                            if (!rebuildRec("本机录音串进注入通道（非通话源）")) return
+                            continue
+                        }
+                        micShareGaveUp = true
+                        slog('W', "换源[串进注入通道]：已试过录音源 ${micShareTried.joinToString(",")} 仍串道，改为重新注册注入策略；${swCtx(rec)}")
+                    }
                 }
                 var got = 0
                 val tr0 = System.nanoTime()
@@ -2054,7 +2385,10 @@ class InjectorService : Binder {
                     // 不开本机麦：没有麦克风读数当节拍，用单调时钟按 10 ms 一帧推进；落后超过 100 ms（被系统冻结 / 写出卡住）就重新起拍，不一口气补
                     java.util.Arrays.fill(inBuf, 0.toShort())
                     val nowC = System.nanoTime()
-                    if (clkNext == 0L || nowC - clkNext > 100_000_000L) clkNext = nowC
+                    if (clkNext == 0L || nowC - clkNext > 100_000_000L) {
+                        if (clkNext != 0L) { rxResync++; rxResyncSec++; rxSkipNs += nowC - clkNext }
+                        clkNext = nowC
+                    }
                     else if (clkNext > nowC) java.util.concurrent.locks.LockSupport.parkNanos(clkNext - nowC)
                     clkNext += hopNs
                     got = hop
@@ -2136,12 +2470,17 @@ class InjectorService : Binder {
                     // QQ 外放去电：响铃期间就进通话模式，接通时模式会短暂离开再进入，接通后 2–3 s 才开麦（TB323FU 实测）。离开通话模式只把计时清零，
                     // 连续离开 ≥ 3 s 才算这通电话结束（以前一离开就重置「本通已做过」，接通时模式闪一下就又撤一次）
                     val mode = runCatching { am?.mode ?: -9 }.getOrDefault(-9)
-                    val inCall = mode == android.media.AudioManager.MODE_IN_COMMUNICATION || mode == android.media.AudioManager.MODE_IN_CALL
+                    // round7 N8：运营商电话（MODE_IN_CALL=2）走基带，AudioPolicy 注入接管不了：不做通话接管、不换录音源，只提示
+                    val carrier = mode == android.media.AudioManager.MODE_IN_CALL
+                    val inCall = mode == android.media.AudioManager.MODE_IN_COMMUNICATION
                     if (mode != lastMode) {
-                        if (lastMode != -99) slog('I', "音频模式 $lastMode → $mode（${if (inCall) "通话中" else "非通话"}）${recDetail()}")
+                        if (lastMode != -99) slog('I', "音频模式 $lastMode → $mode（${if (carrier) "运营商电话" else if (inCall) "通话中" else "非通话"}）${recDetail()}")
+                        if (carrier) { slog('W', "运营商电话（音频模式 2）：走基带，变声接管不了；本次通话不做通话接管、不换录音源（通话录音等不算变声目标）"); micHint = "运营商电话不支持变声" }
+                        else if (lastMode == android.media.AudioManager.MODE_IN_CALL && micHint == "运营商电话不支持变声") micHint = ""
                         lastMode = mode
                     }
-                    if (!inCall) { callSec = 0; if (++callOffSec >= 3) callCycled = false }
+                    if (carrier) { callSec = 0; callOffSec = 0 }
+                    else if (!inCall) { callSec = 0; if (++callOffSec >= 3) callCycled = false }
                     else {
                         callOffSec = 0
                         if (!callCycled) {
@@ -2174,8 +2513,9 @@ class InjectorService : Binder {
                         } else biSilSec = 0
                     }
                     // 仅接收（没开本机麦）：下面的无障碍兜底 / 被静音重建都与本机录音有关，跳过
-                    if (rec != null) {
-                        lvlHist.addLast(secPk); while (lvlHist.size > 3) lvlHist.removeFirst()
+                    if (rec != null) { lvlHist.addLast(secPk); while (lvlHist.size > 3) lvlHist.removeFirst() }
+                    // round7 N8：运营商电话中不做任何换源 / 重建（只记电平）
+                    if (rec != null && !carrier) {
                         if (preOk && (preOn || preRevoked)) {
                             val risk = echoRisk()
                             if (risk) { riskSec++; safeSec = 0 } else { safeSec++; riskSec = 0 }
@@ -2183,6 +2523,7 @@ class InjectorService : Binder {
                                 slog('W', "外放通话开始，退回录音源 $a11yPrevSrc（回声消除），被静音时再改无障碍录音")
                                 a11yThread?.interrupt(); a11yThread = null; a11yBoost(false)
                                 liveSource = a11yPrevSrc; preOn = false; preRevoked = true; a11yFailed = false; a11yChkSec = -1; riskSec = 0
+                                if (preAgc) { agc.stop(); preAgc = false; preChkSec = -1; if (micHint.startsWith("无障碍录音输入偏低")) micHint = "" }
                                 if (!rebuildRec("外放通话退回回声消除")) return
                                 continue
                             }
@@ -2190,6 +2531,23 @@ class InjectorService : Binder {
                                 safeSec = 0
                                 if (preEnable(if (headsetOut()) "已戴耳机" else "通话已结束")) { if (!rebuildRec("改回无障碍录音")) return; continue }
                                 else preRevoked = false
+                            }
+                        }
+                        // round7 N4：开局无障碍录音电平检查（只看有信号的秒：-100 dB 以下是纯静音 / 没读到，不算）
+                        if (preOn && a11yOn && liveSource == 6 && preChkSec >= 0) {
+                            if (tsPlan >= 0 || agc.enabled) preChkSec = -1
+                            else if (secPk > -100f) {
+                                prePeak = maxOf(prePeak, secPk)
+                                if (++preChkSec >= PRE_LVL_SECS) {
+                                    preChkSec = -1
+                                    if (prePeak < PRE_LOW_DB) {
+                                        val g0 = (PRE_AGC_TARGET_DB - prePeak).coerceIn(6f, 24f)
+                                        agc.start(PRE_AGC_TARGET_DB, g0); preAgc = true
+                                        micHint = "无障碍录音输入偏低，已开自动增益"
+                                        slog('W', "无障碍录音（开局）输入偏低：前 ${PRE_LVL_SECS} s 峰值 ${"%.0f".format(prePeak)}dB < ${"%.0f".format(PRE_LOW_DB)}dB（AI 静音门限 ${"%.0f".format(tuneGate)}dB 会吞掉大部分说话），" +
+                                            "开自动增益：目标 ${"%.0f".format(PRE_AGC_TARGET_DB)}dB，初始 +${"%.0f".format(g0)}dB（上限 +30 dB，噪声门 = 底噪 + 10 dB）")
+                                    } else slog('I', "无障碍录音（开局）电平正常：前 ${PRE_LVL_SECS} s 峰值 ${"%.0f".format(prePeak)}dB")
+                                }
                             }
                         }
                         // alpha.6：目标应用的静音状态一变就记一行（以前只在录音数变化时打印，看不出切换后微信是否解除静音）
@@ -2429,9 +2787,9 @@ class InjectorService : Binder {
                     liveLevelDb = (10 * Math.log10(e2 / hop + 1e-12)).toFloat()
                     liveFrames++
                     prime = SR * livePrimeMs / 1000   // 引擎定档后会改
-                    if (!primed && outRing.size() >= prime) { primed = true; fadeInNext = true }
-                    var k = if (primed) outRing.read(ext, 0, hop) else 0
-                    val ob = outRing.size(); obMin = minOf(obMin, ob); obMax = maxOf(obMax, ob)
+                    if (!primed && outRing.size() >= prime) { primed = true; fadeInNext = true; if (linkRx) { rxRate.reset(keepDrift = true); rxEverPrimed = true } }
+                    var k = if (primed) (if (linkRx) rxRate.read(ext, hop) else outRing.read(ext, 0, hop)) else 0
+                    val ob = outRing.size() + (if (linkRx) rxRate.buffered() else 0); obMin = minOf(obMin, ob); obMax = maxOf(obMax, ob)
                     if (primed && k < hop) { underruns++; primed = false; slog('W', "断流#$underruns：输出缓冲只剩 ${k * 1000 / SR}ms"); engine?.takeIf { engineState == "运行" }?.noteTrouble("断流") }
                     // 积压超过「预缓冲 + 一块」就丢旧的回到预缓冲：启动时的积压不会一直挂着变成延迟（1.13 实测稳定在 0.7~1 s）
                     // alpha104：只在积压超 1 s 且最近 0.5 s 输出没有人声时才裁，裁掉的是静音而不是半句话
@@ -2445,7 +2803,11 @@ class InjectorService : Binder {
                     val trimJit = if (linkRx) SR * 30 / 1000 else maxOf(SR * 120 / 1000, blkS / 2)
                     var obNow = outRing.size()
                     if (primed) trimWinMin = minOf(trimWinMin, obNow) else { trimWinMin = 0; trimLastMin = -1 }
-                    if (nowRd - trimWinT >= 1_000_000_000L) { trimWinT = nowRd; trimLastMin = trimWinMin; trimWinMin = Int.MAX_VALUE }
+                    if (nowRd - trimWinT >= 1_000_000_000L) {
+                        trimWinT = nowRd; trimLastMin = trimWinMin; trimWinMin = Int.MAX_VALUE
+                        // round7 N6：按近 1 s 谷底连续调读取速率，把谷底拉向预缓冲（代替每秒裁一刀）
+                        if (linkRx && primed && trimLastMin >= 0) rxRate.update(trimLastMin, prime)
+                    }
                     val valley = if (trimLastMin < 0) -1 else minOf(trimLastMin, trimWinMin)
                     // 目标开麦（按住说话 / 接通）：这一刻 outRing 里全是按下之前的旧音频（缓冲里的音频比现在晚 端到端 + 缓冲 ≈ 0.6 s 以上），
                     // 一次性裁掉多出来的部分，让按下后的第一句早点进对方录音。下限与静音段裁剪完全相同：把近 1 s 谷底拉回预缓冲，且至少留 预缓冲 + 余量，
@@ -2469,11 +2831,13 @@ class InjectorService : Binder {
                             obNow = keep
                         } else slog('I', "目标开麦：裁掉旧积压 0ms，剩 ${obNow * 1000 / SR}ms（$why）")
                     }
-                    if (!joinArm && obNow > prime + blkS && valley > prime + trimJit && (linkRx || System.nanoTime() - lastVoicedNs > 500_000_000L)) {
+                    // round7 N6：传音接收只在突发积压（谷底超出预缓冲 200 ms 以上）时裁；平时的时钟差 / 消费偏慢交给连续追速
+                    val trimOver = if (linkRx) SR / 5 else trimJit
+                    if (!joinArm && obNow > prime + blkS && valley > prime + trimOver && (linkRx || System.nanoTime() - lastVoicedNs > 500_000_000L)) {
                         val keep = maxOf(prime + trimJit, obNow - (valley - prime))
                         if (keep < obNow) {
                             outRing.trimTo(keep)
-                            if (linkRx) joinArm = true   // 有声段也会裁：下一帧开头 5 ms 平滑接上
+                            if (linkRx) { joinArm = true; rxTrimS += (obNow - keep).toLong() }   // 有声段也会裁：下一帧开头 5 ms 平滑接上
                             slog('I', (if (linkRx) "传音：接收缓冲偏高（漂移/突发）" else "输出积压过多（静音段）") + "：近 1 s 谷底 ${valley * 1000 / SR}ms > 预缓冲 ${livePrimeMs}ms + 余量 ${trimJit * 1000 / SR}ms，" +
                                 "丢掉 ${(obNow - keep) * 1000 / SR}ms，剩 ${keep * 1000 / SR}ms")
                             trimLastMin = -1; trimWinMin = Int.MAX_VALUE; trimWinT = nowRd
@@ -2492,6 +2856,23 @@ class InjectorService : Binder {
                         val a = if (k > 0) fxBuf[k - 1] else lastExt
                         if (a != 0f) { val n = minOf(hop - k, declickN); for (j in 0 until n) fxBuf[k + j] = a * (n - 1 - j) / n }
                     }
+                    if (linkRx) {
+                        // round7 N6：断流 / 重新预缓冲时补舒适噪声（按近期收到声音的底噪，-72~-50 dBFS），不补纯静音，减少对方 VoIP 的 AGC / 降噪抽动
+                        if (k == hop) {
+                            var e2 = 0.0; for (i in 0 until hop) { val x = ext[i] / 32768.0; e2 += x * x }
+                            val db = (10 * Math.log10(e2 / hop + 1e-12)).toFloat()
+                            cnFloorDb = if (db < cnFloorDb) maxOf(db, cnFloorDb - 3f) else minOf(db, cnFloorDb + 0.05f)
+                            cnRun = 0
+                        } else if (rxEverPrimed) {
+                            val amp = Math.pow(10.0, cnFloorDb.coerceIn(-72f, -50f) / 20.0).toFloat() * 1.7f
+                            for (i in k until hop) {
+                                cnLp += 0.35f * ((cnRnd.nextFloat() * 2f - 1f) - cnLp)
+                                val fin = if (cnRun < declickN) (cnRun + 1f) / declickN else 1f
+                                fxBuf[i] += cnLp * amp * fin; cnRun++
+                            }
+                            cnSamples += hop - k
+                        }
+                    }
                     lastExt = fxBuf[hop - 1]
                     if (pk > VOICED_PEAK) lastVoicedNs = System.nanoTime()
                     fx.process(fxBuf, hop); voiceTap(fxBuf, hop); mixSfx(fxBuf, hop)
@@ -2508,15 +2889,18 @@ class InjectorService : Binder {
                     if (!writeOutLive(outBytes, tapBuf)) break
                     wrMax = maxOf(wrMax, System.nanoTime() - tw0)
                     val now = System.nanoTime()
-                    if (now - statT >= 1_000_000_000L) {
-                        val rc = recCount()
-                        slog('M', "live/s mic=${"%.0f".format(liveLevelDb)}dB readMax=${rdMax / 1_000_000}ms writeMax=${wrMax / 1_000_000}ms " +
-                            "outBuf=${obMin * 1000 / SR}~${obMax * 1000 / SR}ms 断流+${underruns - lastUnder} 积压mic=${micRing.size() * 1000 / SR}ms 目标在录=$rc" + (if (rec == null) " 本机麦=关（仅接收）" else "") +
-                            // alpha.18：mic= 是这一刻 10 ms 的快照（源 7 字间降噪常为 -120），micPk= 是上一整秒的原始峰值；src= 本机录音源；增益= 自动增益（开着才有）
-                            (if (rec != null) " micPk=${lvlHist.lastOrNull()?.let { "%.0f".format(it) } ?: "?"}dB src=$liveSource" + (if (agc.enabled) " 增益=+${"%.0f".format(agc.gainNowDb())}dB" else "") else ""))
-                        if (rc != lastRec) { slog('I', "目标录音数 $lastRec → $rc ${recDetail()}"); lastRec = rc }
-                        if (shmActive) shmReport(rc)
-                        statT = now; rdMax = 0; wrMax = 0; obMin = Int.MAX_VALUE; obMax = 0; lastUnder = underruns
+                    if (linkRx) rxMinFrames += hop
+                    if (now - statT >= 1_000_000_000L) secStat(now)
+                    // round7 N6：传音接收每分钟一行消费速率测量（注入实际写入 / 墙钟）
+                    if (linkRx && now - rxMinT >= 60_000_000_000L) {
+                        val wallMs = (now - rxMinT) / 1_000_000
+                        val dropMs = (liveDropSamples - rxMinDrop0) * 1000 / SR
+                        val wrMs = rxMinFrames * 1000 / SR - dropMs
+                        val rs = rxRate
+                        slog('I', "传音接收：近 ${wallMs / 1000} s 注入写入 ${wrMs}ms / 墙钟 ${wallMs}ms = ${"%.3f".format(wrMs.toDouble() / wallMs)}；" +
+                            "单调时钟重新起拍 ${rxResync - rxMinResync} 次、跳过 ${(rxSkipNs - rxMinSkipNs) / 1_000_000}ms；写不进丢 ${dropMs}ms；突发裁剪 ${(rxTrimS - rxMinTrimS) * 1000 / SR}ms；" +
+                            "断流 ${underruns - rxMinUnder0} 次、舒适噪声 ${cnSamples * 1000 / SR}ms；当前追速 ${"%.3f".format(rs.ratio)}（输入 ${rs.consumedIn * 1000 / SR}ms → 输出 ${rs.produced * 1000 / SR}ms）")
+                        rxMinT = now; rxMinFrames = 0; rxMinDrop0 = liveDropSamples; rxMinUnder0 = underruns; rxMinResync = rxResync; rxMinSkipNs = rxSkipNs; rxMinTrimS = rxTrimS; cnSamples = 0
                     }
                     continue
                 }
@@ -2542,11 +2926,21 @@ class InjectorService : Binder {
                 if (linkTap) linkRing.write(tapBuf, 0, hop)
                 liveLevelDb = (10 * Math.log10(e / hop + 1e-12)).toFloat()
                 liveFrames++
+                val tw1 = System.nanoTime()
                 if (!writeOutLive(outBytes, tapBuf)) break
+                wrMax = maxOf(wrMax, System.nanoTime() - tw1)
+                // round7 N13：普通变声以前没有任何每秒统计（看不出半音 0 / 目标没开麦 / 注入没被取）
+                val nowN = System.nanoTime()
+                if (nowN - statT >= 1_000_000_000L) secStat(nowN)
             }
         } catch (t: Throwable) {
-            lastError = describe(t)
-            slog('E', "liveLoop", t)
+            if (t is OutOfMemoryError && running) {
+                oomRestart = true
+                slog('E', "liveLoop 内存不足（堆 ${heapLine()}）：${t.message}")
+            } else {
+                lastError = describe(t)
+                slog('E', "liveLoop", t)
+            }
         } finally {
             curRec = null
             a11yThread?.interrupt(); a11yThread = null
@@ -2558,7 +2952,7 @@ class InjectorService : Binder {
             runCatching { softAec?.release() }; softAec = null; aecPrevRef.clear(); aecDuck.reset()
             runCatching { rec?.release() }
             btRestore("变声停止")
-            if (running) disarm("live-end")
+            if (running && !oomRestart) disarm("live-end")
         }
     }
 
@@ -2639,6 +3033,59 @@ class InjectorService : Binder {
         return b.build()
     }
 
+    // ---- round7 N3：游戏接管后「卡住 → 重建注入轨道」在注入线程里同步做，new AudioTrack 阻塞约 9 s 才抛
+    // Cannot create AudioTrack（英雄联盟手游日志：每次断 10 s）。改为后台建轨道、限时 1.5 s；超时 / 失败直接重新注册注入策略。
+    // 前台是游戏，或 60 s 内建轨道失败 / 超时过，第一次卡住就直接重新注册，不再重建轨道。
+    /** 后台重建注入轨道进行中：这期间注入写出直接丢（不结束变声） */
+    @Volatile private var trackRebuilding = false
+    /** 每次后台重建 +1；超时放弃后迟到建成的轨道按代数作废 */
+    @Volatile private var trackGen = 0
+    /** 最近一次建轨道失败 / 超时的时刻（0 = 没有） */
+    @Volatile private var trackFailNs = 0L
+    private val TRACK_REBUILD_WAIT_MS = 1500L
+
+    /** 前台是不是游戏（应用分类 = 游戏，或已知会接管音频的游戏包名） */
+    private fun fgGame(): String? = runCatching {
+        val pkg = fgPkg().takeIf { it != "?" && it.isNotBlank() } ?: return null
+        if (pkg in KNOWN_GAMES) return pkg
+        val ai = shellCtx?.packageManager?.getApplicationInfo(pkg, 0) ?: return null
+        @Suppress("DEPRECATION")
+        if ((Build.VERSION.SDK_INT >= 26 && ai.category == android.content.pm.ApplicationInfo.CATEGORY_GAME) || (ai.flags and android.content.pm.ApplicationInfo.FLAG_IS_GAME) != 0) pkg else null
+    }.getOrNull()
+    private val KNOWN_GAMES = setOf("com.tencent.lolm", "com.tencent.tmgp.sgame", "com.tencent.tmgp.pubgmhd", "com.tencent.ig", "com.tencent.tmgp.cf",
+        "com.tencent.tmgp.speedmobile", "com.miHoYo.Yuanshen", "com.miHoYo.hkrpg", "com.netease.party", "com.netease.dwrg", "com.tencent.jkchess")
+
+    /**
+     * 后台重建注入轨道，最多等 [waitMs]：建成返回 true；失败 / 超时返回 false（超时的那次迟到建成也会被作废、释放）。
+     * 调用方在注入线程里，等待期间 [trackRebuilding] 为 true、写出直接丢。
+     */
+    private fun rebuildTrackTimed(waitMs: Long): Boolean {
+        val pol = policy ?: return false
+        val mix = mixObj ?: return false
+        val g = ++trackGen
+        trackRebuilding = true
+        runCatching { track?.stop() }; runCatching { track?.release() }; track = null
+        val done = java.util.concurrent.CountDownLatch(1)
+        val ok = java.util.concurrent.atomic.AtomicBoolean(false)
+        val t0 = System.nanoTime()
+        Thread({
+            try {
+                val t = runCatching { newInjectTrack(pol, mix) }.getOrNull()
+                val late = g != trackGen || !running || policy !== pol
+                if (t == null || t.state != AudioTrack.STATE_INITIALIZED || late) {
+                    runCatching { t?.release() }
+                    if (late && t != null) slog('W', "注入轨道迟到建成（${(System.nanoTime() - t0) / 1_000_000}ms，已改走重新接管），释放")
+                } else { t.play(); track = t; ok.set(true) }
+            } finally { done.countDown() }
+        }, "micmask-track-rebuild").apply { isDaemon = true; start() }
+        val inTime = runCatching { done.await(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!inTime) { trackGen++; slog('W', "注入轨道重建 ${waitMs}ms 未完成（系统建轨道卡住），放弃等待") }
+        trackRebuilding = false
+        if (ok.get()) { slog('W', "注入轨道已重建（${(System.nanoTime() - t0) / 1_000_000}ms）"); return true }
+        trackFailNs = System.nanoTime()
+        return false
+    }
+
     /** 注入轨道失效（系统音频服务重启等）时从同一个策略重建一条；失败返回 false */
     private fun rebuildTrack(): Boolean = runCatching {
         val pol = policy ?: return false
@@ -2668,7 +3115,7 @@ class InjectorService : Binder {
         val pm = shellCtx?.packageManager
         list.mapNotNull { r ->
             val u = gu.invoke(r) as Int
-            if (u < 10000 || u == callerUid || u == Process.myUid() || u == ShellAudioRecord.REC_UID) return@mapNotNull null
+            if (u < 10000 || u == callerUid || u == Process.myUid() || u == ShellAudioRecord.REC_UID || telephonyRec(r)) return@mapNotNull null
             if (!scopeAll && u !in targetUids) return@mapNotNull null
             val pkg = (runCatching { c.getMethod("getClientPackageName").invoke(r) as String? }.getOrNull()) ?: runCatching { pm?.getNameForUid(u) }.getOrNull() ?: ""
             u to pkg.substringBefore(':')
@@ -2701,16 +3148,18 @@ class InjectorService : Binder {
     private fun routeCheck(inCall: Boolean, ownRec: android.media.AudioRecord?) {
         if (policy == null || cycling || !running) return
         val now = System.nanoTime()
+        val all = runCatching { am?.activeRecordingConfigurations }.getOrNull() ?: return
         val tg = runCatching {
-            val list = am?.activeRecordingConfigurations ?: return
             val gu = android.media.AudioRecordingConfiguration::class.java.getMethod("getClientUid")
-            list.filter { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && (scopeAll || u in targetUids) }
+            all.filter { val u = gu.invoke(it) as Int; u >= 10000 && u != callerUid && u != Process.myUid() && u != ShellAudioRecord.REC_UID && (scopeAll || u in targetUids) && !telephonyRec(it) }
         }.getOrNull() ?: return
         if (tg.isEmpty()) return
         val sub = android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX
         val realMic = setOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC, android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
             android.media.AudioDeviceInfo.TYPE_USB_HEADSET, android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, 26)
+        // round7 N5：「兼容录音」（native_setup）建的录音上 routedDevice 可能取不到 → 用系统录音列表里本机这路会话的设备
         val ownDev = runCatching { ownRec?.routedDevice?.type }.getOrNull()
+            ?: ownRec?.let { r -> runCatching { all.firstOrNull { it.clientAudioSessionId == r.audioSessionId }?.audioDevice?.type }.getOrNull() }
         val tgOnMic = tg.any { runCatching { it.audioDevice?.type }.getOrNull() in realMic }
         // alpha.18：本机录音被路由进注入通道 = 本机与目标都用源 7（通话），共用一路 VOIP_TX 输入（AOSP 14 AudioPolicyManager::getInputForDevice：
         // 该输入配置不能再开新流时复用已在录的输入），整条输入的设备由优先级最高的客户端（目标）决定 → 注入设备 25。
@@ -2722,6 +3171,12 @@ class InjectorService : Binder {
                 ownLoopLastNs = now; ownLoopTries++
                 ownLoopReq = if (ownDev == sub) 1 else 2
             }
+            return
+        }
+        // round7 N5：本机不是源 7（如 vivo + 兼容录音 + 原始麦克风 src=1）也会和目标共用一路输入、被一起路由进注入通道（设备 25）。
+        // 先只重建本机录音、换一种和目标不同的录音源（9 未处理 → 6 语音识别），换完仍串道才退回下面的重新注册策略
+        if (ownRec != null && ownDev == sub && liveSource != android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION && !micShareGaveUp && ownLoopReq == 0) {
+            if (now - ownLoopLastNs >= 1_500_000_000L) { ownLoopLastNs = now; ownLoopTries++; ownLoopReq = 3 }
             return
         }
         if (retakeCount >= 2 || now - retakeLastNs < 1_500_000_000L) return
@@ -2871,10 +3326,23 @@ class InjectorService : Binder {
     private var stallActs = 0
     private var stallSnapLogged = false
 
+    // ---- round7 N11：目标没在录音时系统会暂停注入轨道的消费（现场 uid=2000 usage=15 状态=2），以前被当成「卡住」每秒重建一次
+    /** 看门狗每 200 ms 更新的目标录音数（-1 = 未知） */
+    @Volatile private var tgtRecNow = -1
+    /** 空闲丢弃（目标没在录、注入没被取）开始时刻 / 丢掉的字节；0 = 不在空闲丢弃 */
+    private var idleT0 = 0L
+    private var idleDropBytes = 0L
+    /** 卡住段里重新连续写满的起点（恢复滞回：连续写满 ≥ [STALL_RECOVER_NS] 才算恢复） */
+    private var stallOkSince = 0L
+    private val STALL_RECOVER_NS = 3_000_000_000L
+    /** 本次变声写不进注入轨道丢掉的样本（单声道样本数；卡住 / 空闲 / 重建中都算） */
+    @Volatile private var liveDropSamples = 0L
+
     /** 每次开始实时变声时调 */
     private fun resetLiveWrite() {
         nbWrite = true; stallT0 = 0L; stallDropBytes = 0L; stallActT = 0L; stallActs = 0; stallSnapLogged = false
         outBusySinceNs = 0L; wdWriteLogged = false; outHint = ""
+        idleT0 = 0L; idleDropBytes = 0L; stallOkSince = 0L; tgtRecNow = -1
     }
 
     /**
@@ -2886,7 +3354,7 @@ class InjectorService : Binder {
      */
     private fun writeOutLive(b: ByteArray, mono: ShortArray): Boolean {
         if (shmActive) { ShmSink.write(mono, 0, mono.size); return true }
-        if (cycling) return true
+        if (cycling || trackRebuilding) { liveDropSamples += b.size / FRAME_BYTES; return true }
         if (!nbWrite) {
             outBusySinceNs = System.nanoTime()
             try { return writeOut(b) } finally { outBusySinceNs = 0L }
@@ -2894,7 +3362,14 @@ class InjectorService : Binder {
         var t = track ?: return cycling
         val t0 = System.nanoTime()
         val stalled = stallT0 != 0L
-        val waitNs = (if (stalled) STALL_WAIT_MS else WRITE_WAIT_MS) * 1_000_000L
+        val idle = tgtRecNow == 0
+        // 目标开麦了、之前在空闲丢弃：轨道里压着开麦前的旧声音 → 清掉再写（第一句不带旧尾巴）
+        if (!idle && idleT0 != 0L) {
+            runCatching { t.pause(); t.flush(); t.play() }
+            slog('I', "目标开麦：结束空闲（注入通道 ${(t0 - idleT0) / 1_000_000}ms 没被取声，丢弃 ${idleDropBytes / FRAME_BYTES * 1000 / SR}ms，不算卡住），已清空注入轨道旧数据")
+            idleT0 = 0L; idleDropBytes = 0L
+        }
+        val waitNs = (if (stalled || idle) STALL_WAIT_MS else WRITE_WAIT_MS) * 1_000_000L
         var off = 0
         outBusySinceNs = t0
         try {
@@ -2921,12 +3396,25 @@ class InjectorService : Binder {
         val now = System.nanoTime()
         if (off >= b.size) {
             if (stallT0 != 0L) {
-                slog('I', "注入写出恢复：卡了 ${(now - stallT0) / 1_000_000}ms，丢弃 ${stallDropBytes / FRAME_BYTES * 1000 / SR}ms 音频，处理 $stallActs 次")
-                stallT0 = 0L; stallDropBytes = 0L; stallActs = 0; stallActT = 0L; stallSnapLogged = false; outHint = ""
+                // 恢复滞回：重建后新轨道先把缓冲写满会被误当「恢复」（以前永远是「第 1 次」、每秒重建一次），连续写满 3 s 才算
+                if (stallOkSince == 0L) stallOkSince = now
+                if (now - stallOkSince >= STALL_RECOVER_NS) {
+                    slog('I', "注入写出恢复：卡了 ${(stallOkSince - stallT0) / 1_000_000}ms，丢弃 ${stallDropBytes / FRAME_BYTES * 1000 / SR}ms 音频，处理 $stallActs 次（已连续写满 3 s）")
+                    stallT0 = 0L; stallDropBytes = 0L; stallActs = 0; stallActT = 0L; stallSnapLogged = false; outHint = ""; stallOkSince = 0L
+                }
             }
             return true
         }
+        liveDropSamples += (b.size - off) / FRAME_BYTES
+        if (idle) {
+            // round7 N11：目标没在录音 → 系统不取注入声是正常空闲：静默丢弃，不记卡住、不重建；之前的卡住段作废
+            if (idleT0 == 0L) idleT0 = t0
+            idleDropBytes += (b.size - off).toLong()
+            if (stallT0 != 0L) { stallT0 = 0L; stallDropBytes = 0L; stallActs = 0; stallActT = 0L; stallSnapLogged = false; stallOkSince = 0L; outHint = "" }
+            return true
+        }
         // 没写完：丢掉剩下的
+        stallOkSince = 0L
         if (stallT0 == 0L) stallT0 = t0
         stallDropBytes += (b.size - off).toLong()
         val dur = now - stallT0
@@ -2935,18 +3423,25 @@ class InjectorService : Binder {
                 stallSnapLogged = true
                 slog('W', "注入写出卡住 ${dur / 1_000_000}ms（注入轨道不再取声音，不是麦克风问题）：${audioSnapshot()}")
             }
-            val gap = if (stallActs == 0) 0L else if (stallActs == 1) 3_000_000_000L else 5_000_000_000L
+            val gap = if (stallActs == 0) 0L else 5_000_000_000L   // round7 N11：同一卡住段内两次处理至少隔 5 s
             if (now - stallActT >= gap) {
                 stallActT = now; stallActs++
                 outHint = "注入通道不再取声音（可能被游戏或系统接管），正在重建"
+                val game = if (stallActs == 1) fgGame() else null
+                val recentFail = trackFailNs != 0L && now - trackFailNs < 60_000_000_000L
                 if (stallActs == 2) {
                     slog('W', "注入写出卡住 ${dur / 1_000_000}ms，重建注入轨道后仍卡 → 重新注册注入策略")
                     cyclePolicy("注入写出卡住，撤掉注入后重新接管")
+                } else if (stallActs == 1 && (game != null || recentFail)) {
+                    // round7 N3：游戏接管 / 刚建轨道失败过：重建轨道大概率要卡很久再失败，直接重新注册
+                    slog('W', "注入写出卡住 ${dur / 1_000_000}ms → 直接重新注册注入策略（${if (game != null) "前台是游戏 $game" else "60 s 内建轨道失败过"}，跳过重建轨道）")
+                    stallActs = 2
+                    cyclePolicy("注入写出卡住（${if (game != null) "游戏接管" else "建轨道刚失败过"}），撤掉注入后重新接管")
                 } else {
-                    slog('W', "注入写出卡住 ${dur / 1_000_000}ms → 重建注入轨道（第 $stallActs 次）")
+                    slog('W', "注入写出卡住 ${dur / 1_000_000}ms → 重建注入轨道（第 $stallActs 次，后台限时 ${TRACK_REBUILD_WAIT_MS}ms）")
                     outBusySinceNs = now
-                    val ok = try { rebuildTrack() } finally { outBusySinceNs = 0L }
-                    if (!ok) { slog('W', "注入轨道重建失败 → 重新注册注入策略"); cyclePolicy("注入轨道重建失败，撤掉注入后重新接管") }
+                    val ok = try { rebuildTrackTimed(TRACK_REBUILD_WAIT_MS) } finally { outBusySinceNs = 0L }
+                    if (!ok) { slog('W', "注入轨道重建失败 / 超时 → 重新注册注入策略"); cyclePolicy("注入轨道重建失败，撤掉注入后重新接管") }
                 }
             }
         }
@@ -2977,6 +3472,7 @@ class InjectorService : Binder {
         sfx = null
         slog('I', "DISARM ($why)")
         micHint = ""
+        startSeq++   // exitstuck：作废还在排队 / 加载中的推理启动（重载模型期间按停止，加载完也不会再启动）
         engine?.stop()
         val w = worker
         worker = null
@@ -3035,7 +3531,10 @@ class InjectorService : Binder {
     private fun recCount(): Int = runCatching {
         val list = am?.activeRecordingConfigurations ?: return 0
         val getUid = android.media.AudioRecordingConfiguration::class.java.getMethod("getClientUid")
-        list.count { val u = getUid.invoke(it) as Int; u != Process.myUid() && u != ShellAudioRecord.REC_UID && (u != callerUid || u < 0) }
+        // round7 N15：手动目标只数 ARMED 的 uid（以前输入法等非目标录音也算「目标在录」，还会触发「目标开麦」裁积压）；系统藏起 uid（-1）时照旧计入
+        list.count { val u = getUid.invoke(it) as Int
+            if (u == Process.myUid() || u == ShellAudioRecord.REC_UID || (u == callerUid && u >= 0) || telephonyRec(it)) false
+            else if (!scopeAll && u >= 0) u in targetUids else true }
     }.getOrDefault(0)
 
     /**
@@ -3122,6 +3621,7 @@ class InjectorService : Binder {
             "bench=${engine?.benchSummary ?: ""}",
             "perf=${engine?.takeIf { engineState == "运行" }?.perf() ?: ""}",
             "gen=$engGen",
+            "stuck=${if (engineStuck) 1 else 0}",
             "recPath=$recPath",
             "mic=$micHint",
             "note=${outHint.ifEmpty { if (tuneFocus != 0 && liveExternal) focus.note else "" }}",
