@@ -1,9 +1,18 @@
 {
  "format": 1,
- "updated": 1795895953,
- "count": 7,
- "total": 35.0,
+ "updated": 1796090340,
+ "count": 10,
+ "total": 60.0,
  "sponsors": [
+  {
+   "name": "爱发电用户_VmhX",
+   "avatar": "https://pic1.afdiancdn.com/default/avatar/avatar-orange.png",
+   "amount": 15.0,
+   "since": 1796041064,
+   "last": 1796041064,
+   "expire": 1803817064,
+   "remark": "qq429396528"
+  },
   {
    "name": "爱发电用户_b7beb",
    "avatar": "https://pic1.afdiancdn.com/default/avatar/avatar-purple.png?imageView2/1/",
@@ -65,6 +74,22 @@
    "since": 1795866655,
    "last": 1795866655,
    "expire": 1798458655
+  },
+  {
+   "name": "茹意小梦",
+   "avatar": "https://pic1.afdiancdn.com/default/avatar/avatar-orange.png",
+   "amount": 5.0,
+   "since": 1796086734,
+   "last": 1796086734,
+   "expire": 1798678734
+  },
+  {
+   "name": "ukc34395",
+   "avatar": "https://pic1.afdiancdn.com/default/avatar/avatar-purple.png?imageView2/1/",
+   "amount": 5.0,
+   "since": 1796089529,
+   "last": 1796089529,
+   "expire": 1798681529
   }
  ]
 }
