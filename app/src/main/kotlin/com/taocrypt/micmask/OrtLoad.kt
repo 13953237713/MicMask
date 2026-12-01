@@ -36,7 +36,7 @@ object OrtLoad {
                 val o = mk().apply {
                     addConfigEntry("session.use_ort_model_bytes_directly", "1")
                     addConfigEntry("session.use_ort_model_bytes_for_initializers", "1")
-runCatching { addNnapi(ai.onnxruntime.providers.NNAPIFlags.USE_FP16) }
+runCatching { addNnapi(java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.USE_FP16)) }
                 }
                 env.createSession(buf, o).also { synchronized(keep) { keep[it] = buf } }
             }.onFailure { L.e("ort 缓存加载失败，删除并回退 onnx：${c.name}", it); c.delete() }.getOrNull()
