@@ -31,7 +31,8 @@ if [ ! -f $D/targets.txt ]; then
   else : > $D/targets.txt; fi
 fi
 MV=$(sed -n 's/^version=//p' $MODDIR/module.prop)
-{ echo "module=$MV"; echo "app_uid=$AUID"; echo "pcm=$PCM_SIZE"; echo "stat=$STAT_SIZE"; echo "boot=$(date +%s)"; } > $D/status
+MC=$(sed -n 's/^versionCode=//p' $MODDIR/module.prop)
+{ echo "module=$MV"; echo "module_code=$MC"; echo "app_uid=$AUID"; echo "pcm=$PCM_SIZE"; echo "stat=$STAT_SIZE"; echo "boot=$(date +%s)"; } > $D/status
 
 chown 0:0 $D; chmod 0755 $D
 chown $AUID:2000 $D/pcm $D/targets.txt $D/status; chmod 0664 $D/pcm $D/targets.txt $D/status

@@ -130,6 +130,10 @@ object MicInjector {
         val up = out.lineSequence().firstOrNull { it.startsWith("U|") }?.removePrefix("U|")?.trim()?.toDoubleOrNull() ?: return emptyList()
         val tck = runCatching { android.system.Os.sysconf(android.system.OsConstants._SC_CLK_TCK) }.getOrDefault(100L).coerceAtLeast(1L)
         val now = System.currentTimeMillis()
+        // 已挂钩的目标进程：先问注入服务（它读得到 /dev/micmask/stat），不行再在 App 进程里直接读
+        val hooked = HashSet<Int>()
+        Regex("\\(pid (\\d+)\\) 已挂钩").findAll(runCatching { zygConsumers() }.getOrDefault("")).forEach { m -> m.groupValues[1].toIntOrNull()?.let { hooked += it } }
+        if (hooked.isEmpty()) runCatching { if (ShmSink.available()) ShmSink.consumers().filter { it.stage == 3 && it.alive }.forEach { hooked += it.pid } }
         val res = LinkedHashSet<String>()
         for (l in out.lineSequence().filter { it.startsWith("P|") }) {
             val a = l.split('|', limit = 3); if (a.size < 3) continue
@@ -138,7 +142,10 @@ object MicInjector {
             val st = tail.getOrNull(19)?.toLongOrNull() ?: continue
             val startWall = now - ((up - st.toDouble() / tck) * 1000).toLong()
             val added = addedAt[a[1]] ?: continue
-            if (startWall < added - 2000) res += a[1]
+            // round11：已接入（共享统计槽里有这个 pid 且已挂钩）的不提示；加入时刻 0 = 升级前就选了、时刻未知，按已生效处理
+            val pid = a[2].trim().substringBefore(' ').toIntOrNull()
+            if (pid != null && pid in hooked) continue
+            if (added > 0 && startWall < added - 2000) res += a[1]
         }
         L.i("进程内供音：检查已在运行的目标 ${pkgs.size} 个 → 需重启 ${res.joinToString().ifEmpty { "无" }}")
         return res.toList()
@@ -408,6 +415,26 @@ object MicInjector {
 
     /** 模块的 Zygisk loader 在 MicMask 进程启动时设的环境变量（值 = Zygisk 部分版本）；null = Zygisk 部分没生效 */
     fun zygiskVersion(): String? = runCatching { android.system.Os.getenv("MICMASK_ZYGISK") }.getOrNull()?.takeIf { it.isNotBlank() }
+    /** round11：本版 App 对应的模块构建号（= 模块 module.prop versionCode = loader 设的 MICMASK_ZYGISK = micmask_shm.h MM_MODULE_BUILD） */
+    const val MODULE_BUILD = 3
+    /**
+     * round11：手机上的模块与 App 版本不一致（多为升级 App 后没重刷模块）→ 返回给用户看的提示；一致 / 没装模块 → null。
+     * 依据：loader 设的 MICMASK_ZYGISK（实际加载的 Zygisk 部分），以及 post-fs-data 写的 module_code（旧模块没有这一行）。开机后不会变，算一次缓存。
+     */
+    val zygModuleMismatch: String? by lazy {
+        runCatching {
+            val zyg = zygiskVersion()
+            val present = ShmSink.present()
+            val code = if (present) ShmSink.moduleCode() else null
+            val got = when {
+                zyg != null && zyg != MODULE_BUILD.toString() -> "Zygisk $zyg"
+                present && code == null -> ShmSink.moduleName().ifEmpty { "?" }
+                present && code != MODULE_BUILD -> "versionCode $code"
+                else -> null
+            }
+            got?.let { tr("模块版本与 App 不一致（手机上的模块：{0}，App 需要：{1}）：请重新刷入与 App 同版本的模块并重启", it, MODULE_BUILD) }
+        }.getOrNull()
+    }
     /** 进程内供音可用：Zygisk loader 生效 + 共享通道在 */
     fun zygAvailable(): Boolean = zygiskVersion() != null && ShmSink.present()
     /** 不可用时的原因（日志 / 界面） */
@@ -458,7 +485,11 @@ object MicInjector {
         }.getOrNull()
         sinkNow = when {
             res == null -> { if (want) L.w("进程内供音：注入服务版本过旧（不认识供音方式），回退 AudioPolicy 注入"); "policy" }
-            res.first == 1 -> { L.i("供音方式：进程内供音（模块 Zygisk ${zygiskVersion()}），目标：${zygTargets.sorted().joinToString()}"); "shm" }
+            res.first == 1 -> {
+                L.i("供音方式：进程内供音（模块 Zygisk ${zygiskVersion()}），目标：${zygTargets.sorted().joinToString()}")
+                zygModuleMismatch?.let { L.w("进程内供音：$it") }
+                "shm"
+            }
             else -> { if (want) L.w("进程内供音不可用，回退 AudioPolicy 注入：${why ?: res.second ?: "?"}"); "policy" }
         }
     }
@@ -624,14 +655,33 @@ object MicInjector {
         }.start()
     }
 
-    /** 设置「强制停止注入进程」：当前的先让它自清理退出，再清掉所有注入进程（含卡死的） */
+    /**
+     * round11 P1-c：设置「清除换源记录」。注入进程在的话让它删（同时清内存记录）；再以 shell 身份（Shizuku / root）或在 App 进程里（系统权限模式）删一遍文件，
+     * 注入进程没在跑也能清。返回给用户看的结果。
+     */
+    fun clearSwitchRecords(app: Context): String {
+        val names = listOf("tgt_silence_fail.txt", "voip_silence.txt")
+        val viaSvc = if (binder == null) null else runCatching {
+            call(InjectorService.TX_GUARD, { it.writeInt(4) }) { r -> if (r.dataAvail() >= 8 && r.readInt() == InjectorService.GUARD_MAGIC) { r.readInt(); if (r.dataAvail() > 0) r.readString() else null } else null }
+        }.getOrNull()
+        // 系统权限模式：注入服务在 App 进程里，记录在 no_backup/injector-models
+        runCatching { names.forEach { File(File(app.noBackupFilesDir, "injector-models"), it).delete() } }
+        val viaShell = if (!privMode && shizukuPermitted()) runCatching {
+            shell("rm -f " + names.joinToString(" ") { "/data/local/tmp/micmask-models/$it" } + " && echo ok").trim()
+        }.getOrNull() else null
+        L.i("清除换源记录：注入进程=${viaSvc ?: "未连接/旧版"} shell=${viaShell ?: "不可用"}")
+        return if (viaSvc != null || viaShell?.endsWith("ok") == true || privMode) tr("已清除换源记录，下次变声重新判定")
+            else tr("没有 Shizuku / Root 授权，无法清除换源记录")
+    }
+
+    /** 设置「停止注入」：当前的先让它自清理退出，再清掉所有注入进程（含卡死的） */
     fun forceKillAll(app: Context): String {
         liveOn = false; perfLine = ""; perfDetail = ""
         val b = binder
         if (b != null && b !is InjectorService) exitInjector(b, "用户强制停止")
         else if (b is InjectorService) runCatching { call(InjectorService.TX_DISARM) { } }
         val r = sweepInjectors(app, "用户强制停止")
-        setPhase(Phase.IDLE, tr("已强制停止注入进程，真麦克风已还原"))
+        setPhase(Phase.IDLE, tr("已停止注入，真麦克风已还原"))
         return r
     }
 
@@ -778,8 +828,10 @@ object MicInjector {
                     main.post { status((modeLabel ?: if (external) tr("AI 变声") else tr("普通变声")) + (if (kv["sink"] == "shm") tr(" · 进程内供音") else "") + tr(" · 麦电平 {0} · 目标在录={1} · 缓冲 {2} ms · 断流 {3}", kv["live"], kv["recs"], (kv["outBuf"]?.toIntOrNull() ?: 0) / 48, kv["under"]) + (kv["eng"]?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: statusExtra?.invoke()?.let { " · $it" } ?: "") +
                         // shell 侧 micHint 原文（供 i18n_check）：tr("没有收到麦克风数据，正在重建录音") tr("采集到的是纯静音（麦克风可能被系统静音或被占用）") tr("麦克风被系统静音（其他应用可能占用了录音）") tr("通话占用了降噪录音，已自动改用原始麦克风") tr("麦克风只录到静音，正在换录音方式") tr("麦克风只录到静音：请检查系统的麦克风权限/隐私开关，或在设置里换录音方式")
                         // alpha.18 换源提示：tr("目标被系统静音，已切换方案：原始麦克风 + 无障碍登记") tr("目标被系统静音，已切换方案：无障碍录音") tr("目标被系统静音，已切换方案：未处理录音 + 无障碍登记") tr("目标被系统静音，已切换方案：原始麦克风") tr("目标仍被系统静音：已试过的录音方式都无法解除") tr("本机录音被路由进注入通道，已改用原始麦克风")
+                        // round11（alpha.23）：tr("蓝牙耳机麦没有声音，正在重建") tr("蓝牙耳机麦没有声音（系统没建立通话链路），已改用手机麦")
                         // round9（alpha.21）：tr("此机系统录音机在本机开麦时会被系统静音，请用传音（电脑发送变声、手机只接收注入）") tr("此应用在本机开麦时会被系统静音（换录音方式无效），请用传音（电脑发送变声、手机只接收注入）")
-                        (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + if (it.startsWith(InjectorService.ZYG_HINT_PREFIX)) tr("{0} 在录音但没有接入进程内供音：需重启这些应用（设置›进程内供音目标应用 可一键重启）", it.removePrefix(InjectorService.ZYG_HINT_PREFIX)) else tr(it) } ?: "") +
+                        (if (sinkNow == "shm") zygModuleMismatch?.let { "\n⚠ $it" } ?: "" else "") +
+                        (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + if (it.startsWith(InjectorService.ZYG_HINT_PREFIX)) tr("{0} 在录音但没有接入进程内供音：需重启这些应用（设置›进程内供音目标应用 可一键重启）", it.removePrefix(InjectorService.ZYG_HINT_PREFIX)) else tr(it) + (if (it.contains("请用传音")) tr("（若是误判，如换了耳机 / 升级了系统：设置›其他›清除换源记录）") else "") } ?: "") +
                         // shell 侧 note 原文（2.1.1-alpha.6，供 i18n_check）：tr("注入通道不再取声音（可能被游戏或系统接管），正在重建") tr("声纹聚焦：本机性能不足，已降级")
                         (kv["note"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + tr(it) } ?: "")) }
                     Thread.sleep(300)

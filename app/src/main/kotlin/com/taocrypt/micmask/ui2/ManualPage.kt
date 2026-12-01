@@ -69,20 +69,32 @@ object ManualStore {
     private fun cache(ctx: Context) = File(ctx.filesDir, "manual.md")
     private fun cacheVer(ctx: Context) = File(ctx.filesDir, "manual.ver")
 
-    /** 本地可立即显示的版本：fromCache=true 表示来自上次联网缓存 */
+    /** round11：手册首行后的机读修订号 `<!-- manual-rev: 2026120101 -->`（每次改手册递增）；没有标记 = 0（旧手册） */
+    private val revRe = Regex("<!--\\s*manual-rev:\\s*(\\d+)\\s*-->")
+    fun rev(t: String): Long = revRe.find(t.take(2000))?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+    private fun bundled(ctx: Context): String = runCatching { ctx.assets.open("manual.md").bufferedReader().use { it.readText() } }.getOrDefault("")
+
+    /** 本地可立即显示的版本：fromCache=true 表示来自上次联网缓存（缓存修订号不低于内置才用） */
     fun local(ctx: Context): Pair<String, Boolean> {
         val c = cache(ctx)
         val ver = runCatching { cacheVer(ctx).readText().trim().toInt() }.getOrDefault(0)
-        if (c.isFile && ver >= BuildConfig.VERSION_CODE) runCatching { c.readText() }.getOrNull()?.takeIf { valid(it) }?.let { return it to true }
-        val bundled = runCatching { ctx.assets.open("manual.md").bufferedReader().use { it.readText() } }.getOrDefault("")
-        return bundled to false
+        val b = bundled(ctx)
+        if (c.isFile && ver >= BuildConfig.VERSION_CODE) runCatching { c.readText() }.getOrNull()?.takeIf { valid(it) && rev(it) >= rev(b) }?.let { return it to true }
+        return b to false
     }
 
     /** 粗校验：是 Markdown 手册而不是镜像返回的错误页 */
     fun valid(t: String) = t.length > 500 && t.trimStart().startsWith("#") && !t.contains("<html", ignoreCase = true)
 
-    suspend fun fetch(ctx: Context): String? {
-        val t = com.taocrypt.micmask.update.Updater.fetchGhText(ctx, URL) { valid(it) } ?: return null
+    /**
+     * 拉最新手册。round11：镜像可能返回缓存的旧手册（以前取最先返回的、校验通过就写缓存，App 里一直是旧教程）。
+     * 现在：URL 带时间戳防缓存；只接受修订号不低于「内置 / 当前显示」的结果，镜像之间取修订号最高的；直连拿到合格结果就直接用。
+     */
+    suspend fun fetch(ctx: Context, current: String? = null): String? {
+        val floor = maxOf(rev(bundled(ctx)), current?.let { rev(it) } ?: 0L)
+        val url = URL + "?t=" + System.currentTimeMillis() / 60_000
+        val t = com.taocrypt.micmask.update.Updater.fetchGhBest(ctx, url, { valid(it) }, { rev(it) }, minScore = floor, enough = floor) ?: return null
+        L.i("使用教程：取到修订号 ${rev(t)}（内置 / 当前不低于 $floor）")
         withContext(Dispatchers.IO) {
             runCatching { cache(ctx).writeText(t); cacheVer(ctx).writeText(BuildConfig.VERSION_CODE.toString()) }
                 .onFailure { L.w("使用教程：写缓存失败 ${it.message}") }
@@ -99,7 +111,7 @@ fun ManualPage() {
     // 0 正在获取 1 已更新到最新 2 获取失败（显示本地）
     var net by remember { mutableStateOf(0) }
     LaunchedEffect(Unit) {
-        val t = runCatching { ManualStore.fetch(ctx.applicationContext) }.getOrNull()
+        val t = runCatching { ManualStore.fetch(ctx.applicationContext, first.first) }.getOrNull()
         if (t != null) { if (t != text) text = t; net = 1; L.i("使用教程：已获取最新版（${t.length} 字）") }
         else { net = 2; L.i("使用教程：获取最新版失败，显示${if (first.second) "缓存" else "内置"}版本") }
     }
@@ -262,7 +274,9 @@ internal object Md {
         return out
     }
 
-    fun parse(src: String): List<Block> = parseLines(src.replace("\r\n", "\n").split("\n"))
+    // HTML 注释（如 manual-rev 标记）不显示
+    private val htmlComment = Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL)
+    fun parse(src: String): List<Block> = parseLines(src.replace("\r\n", "\n").replace(htmlComment, "").split("\n"))
 
     private fun parseLines(lines: List<String>): List<Block> {
         val out = ArrayList<Block>()

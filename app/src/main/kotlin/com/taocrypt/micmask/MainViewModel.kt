@@ -368,7 +368,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         LiveService.stop(ctx)
                         if (!again && !_state.value.liveOn) toggleLive()
-                        else _state.value = _state.value.copy(liveMsg = tr("推理多次卡住，已停止：请在设置里「强制停止注入进程」后重试，并导出日志反馈"))
+                        else _state.value = _state.value.copy(liveMsg = tr("推理多次卡住，已停止：请在设置里「停止注入」后重试，并导出日志反馈"))
                     }
                 }.start()
             }
@@ -403,11 +403,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         com.taocrypt.micmask.inject.MicInjector.zygMode = prefs.getBoolean("zyg_mode", false)
         com.taocrypt.micmask.inject.MicInjector.zygTargets = prefs.getStringSet("zyg_targets", emptySet())?.toSet() ?: emptySet()
+        com.taocrypt.micmask.inject.MicInjector.zygModuleMismatch?.let { L.w("MicMask 模块：$it（status: ${com.taocrypt.micmask.inject.ShmSink.status().replace('\n', ' ')}）") }
         if (com.taocrypt.micmask.inject.MicInjector.zygMode && !zygAvail) L.w("进程内供音已开启但不可用：${com.taocrypt.micmask.inject.MicInjector.zygUnavailableWhy()}，变声时回退 AudioPolicy 注入")
         if (zygAvail) Thread { com.taocrypt.micmask.inject.MicInjector.pushZygTargets()?.let { L.w("进程内供音：同步白名单失败：$it") } }.start()
-        // round10：旧版选的白名单没有「加入时刻」→ 记为现在（之前就已在运行的目标会被提示重启一次）
-        run { val m = zygAddedAt(); val miss = com.taocrypt.micmask.inject.MicInjector.zygTargets - m.keys; if (miss.isNotEmpty()) { val now = System.currentTimeMillis(); miss.forEach { m[it] = now }; saveZygAddedAt(m) } }
+        // round11：旧版选的白名单没有「加入时刻」→ 记为 0（时刻未知，按已生效处理，不提示重启；只有之后新加入且未接入的目标才提示）
+        run { val m = zygAddedAt(); val miss = com.taocrypt.micmask.inject.MicInjector.zygTargets - m.keys; if (miss.isNotEmpty()) { miss.forEach { m[it] = 0L }; saveZygAddedAt(m) } }
         _state.value = _state.value.copy(zygAvail = zygAvail, zygMode = com.taocrypt.micmask.inject.MicInjector.zygMode, zygTargets = com.taocrypt.micmask.inject.MicInjector.zygTargets)
+        // round11：开着进程内供音、模块却与 App 不一致 → 启动时提示一次
+        if (com.taocrypt.micmask.inject.MicInjector.zygMode) com.taocrypt.micmask.inject.MicInjector.zygModuleMismatch?.let { _state.value = _state.value.copy(toast = it) }
         com.taocrypt.micmask.inject.MicInjector.recCompat = prefs.getBoolean("rec_compat", false)
         com.taocrypt.micmask.inject.MicInjector.loadScope(prefs)
         // exitstuck：上一个 App 进程（被一键清理 / 强停）留下的注入进程是孤儿，启动时检查并清理
@@ -1840,13 +1843,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(sfxBusy = "", toast = r.fold({ tr("已导出到 {0}", it) }, { L.e("mim3 导出失败", it); tr("导出失败：{0}", it.message) }))
         }
     }
+    /** round11 P1-c：清除换源记录（换源全部无效 / 源 7 会被抢占的学习记录） */
+    fun clearSwitchRecords() {
+        viewModelScope.launch {
+            val r = kotlinx.coroutines.withContext(Dispatchers.IO) { runCatching { com.taocrypt.micmask.inject.MicInjector.clearSwitchRecords(ctx) } }
+            _state.value = _state.value.copy(toast = r.getOrElse { L.e("清除换源记录失败", it); tr("操作失败：{0}", it.message) })
+        }
+    }
     /** 兜底：退出后仍在变声、停不下来时，结束所有注入进程（含卡死、孤儿的），真麦克风随之还原 */
     fun forceStopInjectors() {
         stopAll()
         _state.value = _state.value.copy(toast = tr("正在结束注入进程…"))
         viewModelScope.launch {
             val r = kotlinx.coroutines.withContext(Dispatchers.IO) { runCatching { com.taocrypt.micmask.inject.MicInjector.forceKillAll(ctx) } }
-            _state.value = _state.value.copy(toast = r.getOrElse { L.e("强制停止注入进程失败", it); tr("操作失败：{0}", it.message) })
+            _state.value = _state.value.copy(toast = r.getOrElse { L.e("停止注入失败", it); tr("操作失败：{0}", it.message) })
         }
     }
 

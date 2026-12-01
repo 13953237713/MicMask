@@ -140,13 +140,28 @@ JNIEXPORT jstring JNICALL Java_com_taocrypt_micmask_inject_ShmSink_nStats(JNIEnv
     g_stat = s;
   }
   if (s->magic.load(std::memory_order_acquire) != mm::MM_STAT_MAGIC) return env->NewStringUTF("");
+  // 头 version 1 = 旧模块：alpha.17 及更早是 pkg[56]（没有 smoothed，包名从 smoothed 的偏移开始），alpha.18–22 是 smoothed + pkg[48]。
+  // 两者都写 version 1，按槽内容区分：smoothed 处 8 字节全是包名字符 → 旧布局（真实计数不可能长成这样）
+  const bool v1 = s->version < 2;
   const uint64_t now = mm::mmNowNs();
   for (const auto& sl : s->slot) {
     int32_t pid = sl.pid.load(std::memory_order_acquire);
     if (pid <= 0) continue;
-    char pkg[sizeof(sl.pkg) + 1]{};
-    memcpy(pkg, sl.pkg, sizeof(sl.pkg));
+    const char* sm = reinterpret_cast<const char*>(&sl.smoothed);
+    bool legacy = false;
+    if (v1) {
+      legacy = true;
+      for (int i = 0; i < 8; ++i) {
+        char c = sm[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':')) { legacy = false; break; }
+      }
+    }
+    constexpr size_t kLegacyPkg = sizeof(sl.pkg) + sizeof(uint64_t);   // 56
+    char pkg[kLegacyPkg + 1]{};
+    if (legacy) memcpy(pkg, sm, kLegacyPkg);
+    else memcpy(pkg, sl.pkg, sizeof(sl.pkg));
     for (char& c : pkg) if (c == '|' || c == '\n') c = '_';
+    const unsigned long long smoothed = legacy ? 0ULL : (unsigned long long)sl.smoothed.load();
     uint64_t lr = sl.lastReadNs.load(std::memory_order_relaxed);
     long long ago = lr && now >= lr ? (long long)((now - lr) / 1000000ULL) : -1;
     uint32_t rc = sl.rate.load(std::memory_order_relaxed);
@@ -156,10 +171,26 @@ JNIEXPORT jstring JNICALL Java_com_taocrypt_micmask_inject_ShmSink_nStats(JNIEnv
              sl.uid.load(), sl.hookMask.load(), sl.stage.load(), sl.error.load(), ago,
              (unsigned long long)sl.reads.load(), (unsigned long long)(sl.underrun.load() / 48),
              (unsigned long long)(sl.skipped.load() / 48), (unsigned long long)sl.passthru.load(),
-             rc & 0xffffffu, rc >> 24, alive ? 1 : 0, (unsigned long long)sl.smoothed.load());
+             rc & 0xffffffu, rc >> 24, alive ? 1 : 0, smoothed);
     out += line;
   }
   return env->NewStringUTF(out.c_str());
+}
+
+// 共享统计头：「version|build」（模块构建号；旧模块 build=0）；没打开 / 未初始化 → ""
+JNIEXPORT jstring JNICALL Java_com_taocrypt_micmask_inject_ShmSink_nStatHdr(JNIEnv* env, jclass) {
+  std::lock_guard<std::mutex> lk(g_lock);
+  const mm::MmStat* s = g_stat;
+  if (!s) {
+    std::string e;
+    s = map_file<mm::MmStat>(mm::MM_STAT, false, e);
+    if (!s) return env->NewStringUTF("");
+    g_stat = s;
+  }
+  if (s->magic.load(std::memory_order_acquire) != mm::MM_STAT_MAGIC) return env->NewStringUTF("");
+  char b[48];
+  snprintf(b, sizeof(b), "%u|%u", s->version, s->version >= 2 ? s->build : 0u);
+  return env->NewStringUTF(b);
 }
 
 }  // extern "C"

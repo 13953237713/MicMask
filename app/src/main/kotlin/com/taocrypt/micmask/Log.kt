@@ -252,11 +252,13 @@ object L {
 
     /**
      * phone15：logcat.txt 以前常是 0 行（vivo 等机型实测）。推断原因：普通 App 只能读到自己 uid 的日志，且部分厂商默认关闭了日志缓冲
-     * （vivo 需在拨号盘输入 *#*#112#*#* 打开「日志开关」）；以前 stderr 混在输出里、空了也不知道为什么。现在：
-     *  1. 先照旧 `logcat -d --pid=本进程`；记退出码与 stderr；
-     *  2. 为空 → 不带 --pid 再读一次自己能看到的（本 uid 全部进程）；
-     *  3. 仍为空且有 Shizuku/root（注入服务那套）→ 以 shell 身份抓 `logcat -d`，只留本 App 进程、ActivityManager / lmkd / 音频相关行；
-     *  4. 都拿不到时写明原因和相关系统属性，而不是留一个空文件。
+     * （vivo 需在拨号盘输入 *#*#112#*#* 打开「日志开关」）；以前 stderr 混在输出里、空了也不知道为什么。
+     * round11（rec3 分诊 P2）：以前只有本进程为空时才以 shell 身份抓，录音机崩溃、模块、蓝牙这些问题都看不到。现在：
+     *  1. 本进程：`logcat -d --pid=本进程`，为空再不带 --pid 读本 uid 可见的；
+     *  2. 有 Shizuku / root（注入服务那套）时**始终**追加一段系统 logcat（main/system/crash），只留：本 App、崩溃（FATAL / DEBUG / tombstone）、
+     *     MicMaskZyg（模块）、音频（AudioFlinger / AudioPolicy / AudioRecord / AudioService / AudioDeviceBroker…）、蓝牙（BtHelper / SCO / HFP / LE Audio）、
+     *     ActivityManager / lmkd，以及进程内供音白名单里的包名；
+     *  3. 都拿不到时写明原因和相关系统属性，而不是留一个空文件。
      */
     private fun collectLogcat(lines: Int): String {
         val sb = StringBuilder()
@@ -271,19 +273,34 @@ object L {
             Triple(if (done) p.exitValue() else -1, out, err.toString().trim())
         }.getOrElse { Triple(-2, "", "${it.javaClass.simpleName}: ${it.message}") }
         val pid = Process.myPid()
+        var own = false
         val a = run("logcat", "-d", "-v", "threadtime", "-t", "$lines", "--pid=$pid")
-        if (a.second.isNotBlank()) return a.second
-        sb.append("# logcat --pid=$pid 为空：exit=${a.first} stderr=${a.third.ifEmpty { "（无）" }}\n")
-        val b = run("logcat", "-d", "-v", "threadtime", "-t", "$lines")
-        if (b.second.isNotBlank()) { sb.append("# 改为不带 --pid（本 App 可见的日志）：\n").append(b.second); return sb.toString() }
-        sb.append("# logcat（不带 --pid）也为空：exit=${b.first} stderr=${b.third.ifEmpty { "（无）" }}\n")
-        val sh = runCatching {
+        if (a.second.isNotBlank()) { sb.append("# 本进程（logcat --pid=$pid）：\n").append(a.second); own = true }
+        else {
+            sb.append("# logcat --pid=$pid 为空：exit=${a.first} stderr=${a.third.ifEmpty { "（无）" }}\n")
+            val b = run("logcat", "-d", "-v", "threadtime", "-t", "$lines")
+            if (b.second.isNotBlank()) { sb.append("# 改为不带 --pid（本 App 可见的日志）：\n").append(b.second); own = true }
+            else sb.append("# logcat（不带 --pid）也为空：exit=${b.first} stderr=${b.third.ifEmpty { "（无）" }}\n")
+        }
+        if (!sb.endsWith("\n")) sb.append('\n')
+        val inj = com.taocrypt.micmask.inject.MicInjector
+        val canShell = runCatching { inj.shizukuRunning() }.getOrDefault(false)
+        val sh = if (!canShell) "ERR 没有 Shizuku / root" else runCatching {
             val pkg = BuildConfig.APPLICATION_ID
-            com.taocrypt.micmask.inject.MicInjector.shellCmd(
-                "logcat -d -v threadtime -t 20000 | grep -E ' $pid |$pkg|ActivityManager|lmkd|LowMemoryKiller|AudioPolicy|AudioRecord|AudioFlinger|ApplicationExitInfo|vivo.*(kill|clean)|MicMask' | tail -n 3000")
+            val keys = mutableListOf(" $pid ", pkg.replace(".", "\\."), "MicMask", "FATAL", "AndroidRuntime", " DEBUG ", "[Tt]ombstone", "crash_dump", "libc ",
+                "AudioFlinger", "AudioPolicy", "AudioRecord", "AudioService", "AudioDeviceBroker", "AudioSystem", "APM_", "audio_hw", "BtHelper", "[Bb]luetooth.*([Ss]co|SCO|[Hh]fp|HFP|[Hh]eadset|LeAudio|LE_AUDIO)",
+                "ActivityManager", "lmkd", "LowMemoryKiller", "ApplicationExitInfo")
+            // 进程内供音白名单里的包名（只留合法包名字符；点转义）
+            inj.zygTargets.filter { t -> t.isNotEmpty() && t.all { it.isLetterOrDigit() || it == '.' || it == '_' } }.take(30).forEach { keys += it.replace(".", "\\.") }
+            val pat = keys.joinToString("|")
+            inj.shellCmd("logcat -d -b main -b system -b crash -v threadtime -t 30000 | grep -E '$pat' | tail -n 4000")
         }.getOrElse { "ERR ${it.message}" }
-        if (sh.isNotBlank() && !sh.startsWith("ERR")) { sb.append("# 以 shell 身份（Shizuku/root）抓取，只留本进程与 ActivityManager/lmkd/音频相关行：\n").append(sh).append('\n'); return sb.toString() }
-        sb.append("# shell 身份抓取不可用：${sh.take(200).ifEmpty { "（输出为空）" }}\n")
+        if (sh.isNotBlank() && !sh.startsWith("ERR")) {
+            sb.append("\n# 系统 logcat（以 shell 身份经 Shizuku/root 抓取，已过滤：本 App、崩溃、MicMaskZyg、音频、蓝牙、ActivityManager/lmkd、白名单包名）：\n").append(sh).append('\n')
+            return sb.toString()
+        }
+        sb.append("# 系统 logcat 未附带：${sh.take(200).ifEmpty { "（输出为空）" }}\n")
+        if (own) return sb.toString()
         val props = listOf("persist.sys.log.ctrl", "persist.log.tag", "log.tag", "persist.logd.size", "ro.logd.kernel", "persist.vivo.log.enable", "sys.vivo.log", "ro.vivo.product.release.name")
             .joinToString(" ") { k -> "$k=${run("getprop", k).second.trim().ifEmpty { "-" }}" }
         sb.append("# 推断：系统没有给本 App 保留日志（部分厂商默认关闭日志，vivo/iQOO 可在拨号盘输入 *#*#112#*#* 打开日志开关后重现问题再导出）。相关属性：$props\n")

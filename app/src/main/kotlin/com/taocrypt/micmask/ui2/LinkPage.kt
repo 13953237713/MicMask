@@ -588,7 +588,7 @@ private fun LinkAdvanced() {
             SwitchPreference(checked = ls.auto, onCheckedChange = { LinkHub.setAuto(it) }, title = tr("自动连接"),
                 summary = tr("打开 App 时恢复接收、连上配对过的设备；断线后自动重连"))
             ArrowPreference(title = tr("本机名称"), summary = ls.name, onClick = { rename = true })
-            WindowDropdownPreference(items = listOf(tr("MicMask 自有（加密，推荐）"), tr("兼容 MicYou")), selectedIndex = ls.proto, title = tr("协议"),
+            WindowDropdownPreference(items = listOf(tr("MicMask 自有（加密，推荐）"), tr("兼容 MicYou")), selectedIndex = ls.proto, title = tr("传输协议"),
                 summary = if (busy) tr("收发进行中不能切换，先停止") else if (ls.proto == LinkHub.PROTO_MM) tr("与 MicMask 电脑版或另一台 MicMask 互传，加密") else tr("与 MicYou 电脑端互通，明文、只发 PCM"),
                 enabled = !busy, onSelectedIndexChange = { LinkHub.setProto(it) })
             if (ls.proto == LinkHub.PROTO_MM) WindowDropdownPreference(items = listOf(tr("Opus（省流量、抗丢包）"), tr("PCM（USB / 热点直连）")), selectedIndex = codec, title = tr("编码偏好"),
@@ -623,7 +623,7 @@ private fun LinkAdvanced() {
                         .onFailure { com.taocrypt.micmask.L.w("打开悬浮窗授权页失败：${it.message}") }
                 } else { LinkHub.setOverlay(on); com.taocrypt.micmask.link.LinkOverlayService.sync(ctxA) }
             }, title = tr("性能悬浮窗"), summary = tr("屏幕顶部状态栏下方一个小胶囊：端到端延迟、抖动 / 缓冲、丢包、码率、对方推理耗时、CPU。单击切换完整 / 精简，长按后拖动"))
-            // round10：隧道内不加密排在最后（顺序：自动连接 → 本机名称 → 协议 → 编码偏好 → 传音耳返 → 性能悬浮窗 → 隧道内不加密）
+            // round10：隧道内不加密排在最后（顺序：自动连接 → 本机名称 → 传输协议 → 编码偏好 → 传音耳返 → 性能悬浮窗 → 隧道内不加密）
             if (ls.proto == LinkHub.PROTO_MM) {
                 var warnPlain by remember { mutableStateOf(false) }
                 SwitchPreference(checked = ls.plainOn, onCheckedChange = { if (it) warnPlain = true else LinkHub.setPlain(false) }, title = tr("隧道内不加密"),

@@ -22,7 +22,12 @@ namespace mm {
 constexpr uint32_t MM_PCM_MAGIC = 0x314D4D50;   // "PMM1"
 constexpr uint32_t MM_PCM_VERSION = 1;
 constexpr uint32_t MM_STAT_MAGIC = 0x314D4D53;  // "SMM1"
-constexpr uint32_t MM_STAT_VERSION = 1;
+// 2（2.1.1-alpha.23 起）：MmStat 头写入模块构建号 build；槽布局 = 第 6 轮（alpha.18）起的 smoothed + pkg[48]。
+// 1：头里没有 build。alpha.18–22 的模块（smoothed + pkg[48]）与 alpha.17 及更早的模块（pkg[56]、没有 smoothed）都写 1，
+//    读取方按槽内容区分（见 App 侧 jni_shm.cpp 的 legacy 解析）。
+constexpr uint32_t MM_STAT_VERSION = 2;
+// 模块构建号 = module.prop 的 versionCode = loader 设的 MICMASK_ZYGISK；App 侧 MicInjector.MODULE_BUILD 要与它一致
+constexpr uint32_t MM_MODULE_BUILD = 3;
 constexpr uint32_t MM_RATE = 48000;
 constexpr uint32_t MM_CAPACITY = 96000;          // 2 s
 constexpr uint32_t MM_SLOTS = 32;
@@ -76,8 +81,9 @@ struct alignas(64) MmSlot {
     std::atomic<uint64_t> underrun;       // 欠载（补舒适噪声）的帧数（48 kHz 计）
     std::atomic<uint64_t> skipped;        // 前跳丢掉的帧数（48 kHz 计）
     std::atomic<uint64_t> passthru;       // 放行真麦的次数（心跳过期 / 关）
-    std::atomic<uint64_t> smoothed;       // 第 6 轮：平滑拼接次数（切换 / 前跳交叉淡化）。由原 pkg[56] 的后 8 字节改来，
-                                          // 布局与大小不变（包名本来就以 NUL 结尾、最长 47 字符），新旧版本互读不出错
+    std::atomic<uint64_t> smoothed;       // 第 6 轮（alpha.18）：平滑拼接次数（切换 / 前跳交叉淡化）。占的是原 pkg[56] 的**前** 8 字节
+                                          // （pkg 随之后移并缩成 48 字节），槽大小不变但新旧布局不能直接互读：
+                                          // 旧模块配新 App 时这 8 字节是包名开头（如 "com.andr"），App 按 MmStat 头的 version/build 与内容判断后按旧偏移解析
     char pkg[48];
 };
 static_assert(sizeof(MmSlot) == 128, "slot size");
@@ -85,7 +91,8 @@ static_assert(sizeof(MmSlot) == 128, "slot size");
 struct alignas(64) MmStat {
     std::atomic<uint32_t> magic;
     uint32_t version, slots, slotSize;
-    uint8_t reserved[64 - 16];
+    uint32_t build;                       // version ≥ 2：模块构建号（MM_MODULE_BUILD）；旧模块这里是 0
+    uint8_t reserved[64 - 20];
     MmSlot slot[MM_SLOTS];
 };
 static_assert(sizeof(MmStat) == 64 + MM_SLOTS * 128, "stat size");     // 4160，post-fs-data.sh 用

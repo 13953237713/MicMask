@@ -40,6 +40,12 @@ object ShmSink {
 
     /** 模块 post-fs-data 写的状态（selinux=fail 表示标签没打上） */
     fun status(): String = runCatching { File(STATUS).readText().trim() }.getOrDefault("")
+    /** round11：status 里的模块 versionCode（2.1.1-alpha.23 起的模块才写 module_code；旧模块 → null） */
+    fun moduleCode(): Int? = status().lineSequence().firstOrNull { it.startsWith("module_code=") }?.substringAfter('=')?.trim()?.toIntOrNull()
+    /** status 里的模块版本名（module=…） */
+    fun moduleName(): String = status().lineSequence().firstOrNull { it.startsWith("module=") }?.substringAfter('=')?.trim().orEmpty()
+    /** round11：共享统计头「version|build」（旧模块 build=0）；读不到为空 */
+    fun statHdr(): String = if (!available()) "" else runCatching { nStatHdr() }.getOrDefault("")
 
     /** 打开写入端；成功返回 null */
     fun open(targetMs: Int = TARGET_MS): String? {
@@ -102,4 +108,5 @@ object ShmSink {
     @JvmStatic private external fun nWrite(pcm: ShortArray, off: Int, n: Int): Boolean
     @JvmStatic private external fun nBeat()
     @JvmStatic private external fun nStats(): String
+    @JvmStatic private external fun nStatHdr(): String
 }

@@ -262,6 +262,36 @@ object Updater {
         firstOf(ms.map { m -> suspend { getText(mirrorUrl(m, url), 10000).takeIf(valid) } })
     }
 
+    /**
+     * round11：拉 GitHub 上的文本并取「最新」的一份（使用教程用）。镜像可能返回缓存的旧文件，所以不取最先返回的：
+     * 用户镜像 + 直连依次试，[score] 达到 [enough] 就直接用；否则并发问所有镜像，最多等 [waitMs]，在合格（[valid] 且 score ≥ [minScore]）的结果里取 score 最高的。
+     */
+    suspend fun fetchGhBest(ctx: Context, url: String, valid: (String) -> Boolean, score: (String) -> Long, minScore: Long,
+                            enough: Long = Long.MAX_VALUE, waitMs: Long = 12000): String? = withContext(Dispatchers.IO) {
+        var best: String? = null; var bestS = Long.MIN_VALUE
+        fun offer(t: String?) { if (t != null && valid(t)) { val s = score(t); if (s >= minScore && s > bestS) { best = t; bestS = s } } }
+        for (m in userMirrors(ctx) + listOf<String?>(null)) {
+            offer(runCatching { getText(mirrorUrl(m, url), 8000) }.getOrNull())
+            if (m == null && best != null && bestS >= enough) return@withContext best   // 直连合格就用（镜像可能是缓存）
+        }
+        if (mode(ctx) == 1) return@withContext best
+        val ms = mirrorCandidates(ctx)
+        // 各镜像在后台并发拉（getText 是阻塞 IO，不能靠取消打断），结果进通道；这里最多等 waitMs，收齐或超时就取最好的
+        val ch = Channel<String?>(ms.size.coerceAtLeast(1))
+        ms.forEach { m -> scope.launch(Dispatchers.IO) { ch.trySend(runCatching { getText(mirrorUrl(m, url), 10000) }.getOrNull()) } }
+        val deadline = System.currentTimeMillis() + waitMs
+        var n = 0
+        while (n < ms.size) {
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) break
+            val r = withTimeoutOrNull(left) { ch.receive() } ?: if (System.currentTimeMillis() >= deadline) break else null
+            n++
+            offer(r)
+        }
+        if (n < ms.size) L.i("拉取 $url：${waitMs / 1000}s 内 ${ms.size} 个镜像返回了 $n 个，取已拿到的最好结果")
+        best
+    }
+
     /** 检查更新；[silent]=启动时自动检查：只在有新版且没被跳过（或强制）时弹框 */
     fun check(ctx: Context, silent: Boolean = false) {
         val s = _state.value

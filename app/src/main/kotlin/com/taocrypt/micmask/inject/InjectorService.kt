@@ -132,8 +132,9 @@ class InjectorService : Binder {
          * 注入进程看门狗（2.1.1 exitstuck）：op(int)
          *  1 = HELLO：appPid(int) + appToken(StrongBinder) → 回 [GUARD_MAGIC] pid(int)。服务记下 App 主进程，linkToDeath 它的 token，
          *      之后 App 进程消失 / binder 死亡 / 持续无心跳（任何来自 App 的事务都算心跳）时自动注销注入、还原并自杀；
-         *  2 = EXIT：why(String) → 回 [GUARD_MAGIC] pid(int)，随后注销注入、还原并结束本进程（「强制停止注入进程」用）；
-         *  3 = PID → 回 [GUARD_MAGIC] pid(int)。
+         *  2 = EXIT：why(String) → 回 [GUARD_MAGIC] pid(int)，随后注销注入、还原并结束本进程（设置「停止注入」用）；
+         *  3 = PID → 回 [GUARD_MAGIC] pid(int)；
+         *  4 = 清除换源记录（round11）：删 tgt_silence_fail.txt、voip_silence.txt 并清内存里的记录 → 回 [GUARD_MAGIC] pid(int) + 结果(String)。
          * 旧服务不认识这个事务码，应答为空，App 读到 magic 不对即按旧版处理。
          */
         const val TX_GUARD = 29
@@ -266,6 +267,7 @@ class InjectorService : Binder {
                                 slog('I', "看门狗：App pid=$pid uid=$callerUid 已登记（本注入进程 pid=${Process.myPid()}）")
                             }
                         }
+                        4 -> reply?.writeString(clearSwitchRecords())
                         2 -> {
                             val why = data.readString().orEmpty().ifEmpty { "App 请求" }
                             if (inApp) disarm("guard-exit: $why")
@@ -349,7 +351,8 @@ class InjectorService : Binder {
                             }
                             sinkWant = if (want == 1 && detail == null) 1 else 0
                             slog(if (detail != null) 'W' else 'I', "供音方式 → " + (if (sinkWant == 1) "进程内供音（模块，共享通道 ${ShmSink.DIR}）" else "AudioPolicy 注入") +
-                                (detail?.let { "；进程内供音不可用：$it" } ?: "") + (if (want == 1 && targets != null) "；白名单 ${targets.lines().count { it.isNotBlank() }} 个" else ""))
+                                (detail?.let { "；进程内供音不可用：$it" } ?: "") + (if (want == 1 && targets != null) "；白名单 ${targets.lines().count { it.isNotBlank() }} 个" else "") +
+                                (if (sinkWant == 1) "；模块 status=${ShmSink.status().replace('\n', ' ')} 统计头(version|build)=${ShmSink.statHdr().ifEmpty { "未初始化" }}" else ""))
                             reply?.writeInt(sinkWant)
                             reply?.writeString(detail)
                         }
@@ -469,7 +472,7 @@ class InjectorService : Binder {
                             engine?.let { e -> engine = null; runCatching { e.release() } }; engineState = ""
                             System.gc()
                             slog('E', "性能测试失败：注入进程内存不足（堆 ${heapLine()}），已释放推理引擎")
-                            "失败：内存不足，已释放模型（请停止变声后在设置里「强制停止注入进程」再测）"
+                            "失败：内存不足，已释放模型（请停止变声后在设置里「停止注入」再测）"
                         } catch (t: Throwable) { slog('E', "性能测试失败", t); "失败：" + describe(t) }
                         slog('I', "性能测试结束：堆 ${heapLine()}")
                         if (liveAi && running && my == startSeq) coldStart(my)
@@ -994,6 +997,18 @@ class InjectorService : Binder {
         runCatching { tsFailFile.writeText(tsFailPkgs.sorted().joinToString("") { "$it ${Build.FINGERPRINT}\n" }) }
         slog('I', "换源：$pkg 本机开麦时已不再被静音（$why），从「全部无效」记录里移除")
     }
+    /**
+     * round11 P1-c：设置「清除换源记录」。删掉「换源全部无效」（tgt_silence_fail.txt）与「本机源 7 会被目标抢占静音」（voip_silence.txt）两份学习记录，
+     * 内存里的记录一并清空（本次变声中已确认的冲突 avoidVoip 不动）。返回给 App 的一行结果。
+     */
+    private fun clearSwitchRecords(): String {
+        val names = listOf("tgt_silence_fail.txt", "voip_silence.txt")
+        val gone = names.filter { n -> val f = java.io.File(MODEL_DIR, n); f.exists() && f.delete() }
+        tsFailPkgs.clear(); voipSilenceLearned = false
+        val msg = if (gone.isEmpty()) "没有换源记录" else "已删除 ${gone.joinToString("、")}"
+        slog('I', "换源：用户清除换源记录（$MODEL_DIR）：$msg")
+        return msg
+    }
     /** 目标 uid → 包名（先看录音会话，再问 PackageManager） */
     private fun pkgOfUid(u: Int): String = recordingTargets().firstOrNull { it.first == u }?.second?.takeIf { it.isNotEmpty() }
         ?: runCatching { shellCtx?.packageManager?.getNameForUid(u)?.substringBefore(':') }.getOrNull().orEmpty()
@@ -1321,7 +1336,17 @@ class InjectorService : Binder {
                 if (armed) {
                     // round10 P0（alpha.19 回归修复）：vivo / 小米等把切到后台的 App 整个冻结（检测不一定读得到），心跳停了但进程还在。
                     // 只要 App 进程还在（/proc 可见且进程名对）或令牌 binder 没死，就只记日志、注入继续；App 真没了由 appAlive / 令牌死亡 / 停止请求处理。
-                    val tokAlive = guardToken?.isBinderAlive == true
+                    val tok = guardToken
+                    val tokAlive = tok?.isBinderAlive == true
+                    if (pid == 0 && tok == null) {
+                        // round11：看不到 /proc 又没有令牌（旧版 App / HELLO 读令牌失败）：无法判断 App 在不在，只记日志不撤；
+                        // App 退出仍由停止请求处理（旧 App 不会发令牌，也就没有令牌死亡回调）
+                        if (!aliveLogged) {
+                            aliveLogged = true
+                            slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有事务，看不到 App 进程（/proc 不可见）且没有令牌，无法确认 App 状态，只记录、注入继续")
+                        }
+                        continue
+                    }
                     val appStillThere = pid > 0 || tokAlive
                     if (appStillThere) {
                         if (!aliveLogged) {
@@ -1330,8 +1355,13 @@ class InjectorService : Binder {
                                 (if (pid > 0) "pid=$pid" else "/proc 不可见，令牌未断") + "；冻结检测：" + (frozenWhy ?: "未检测到，推断被系统后台冻结") + "），注入继续")
                         }
                         if (now - lastRecPollMs >= 5000) { lastRecPollMs = now; if (runCatching { recCount() }.getOrDefault(0) > 0) lastTgtRecMs = now }
-                        // 兜底：App 活着却长时间不管（真正卡死）——无事务 ≥ 30 min 且最近 10 min 没有目标在录音，且没确认被冻结
-                        if (!frozen && !beatWarned && idle >= GUARD_BEAT_STUCK_MS && now - lastTgtRecMs >= GUARD_STUCK_NOREC_MS) {
+                        // 兜底：App 活着却长时间不管（真正卡死）——无事务 ≥ 30 min 且最近 10 min 没有目标在录音，且没确认被冻结。
+                        // round11：只在 /proc 可见（pid > 0）时生效；看不到 /proc（hidepid，如 OPPO PKC110）时只认令牌死亡，到点只记日志
+                        if (pid == 0 && !beatWarned && idle >= GUARD_BEAT_STUCK_MS && now - lastTgtRecMs >= GUARD_STUCK_NOREC_MS) {
+                            beatWarned = true
+                            slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有事务且 ${(now - lastTgtRecMs) / 1000}s 没有目标录音，但看不到 App 进程、令牌未断，只记录、注入继续（令牌断或停止请求时才还原真麦）")
+                        }
+                        if (pid > 0 && !frozen && !beatWarned && idle >= GUARD_BEAT_STUCK_MS && now - lastTgtRecMs >= GUARD_STUCK_NOREC_MS) {
                             beatWarned = true
                             slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有任何事务且 ${(now - lastTgtRecMs) / 1000}s 没有目标录音（App 可能卡死），撤掉注入、还原真麦")
                             InjectorGuard.record("App ${idle / 1000}s 无事务且长时间无目标录音（pid=$pid），已撤掉注入")
@@ -1340,11 +1370,11 @@ class InjectorService : Binder {
                         continue
                     }
                     if (!beatWarned) {
-                        // 看不到 App 进程、也没有可用令牌：无法确认 App 还在，按旧逻辑撤
+                        // 看不到 App 进程、令牌已断（死亡回调没赶上）：App 不在了，撤注入
                         beatWarned = true
-                        slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有任何事务，且看不到 App 进程 / 没有令牌，撤掉注入、还原真麦")
-                        InjectorGuard.record("心跳超时 ${idle / 1000}s（App 进程不可见、无令牌），已撤掉注入")
-                        guardCleanup("App 心跳超时")
+                        slog('W', "看门狗：注入中 App 已 ${idle / 1000}s 没有任何事务，看不到 App 进程且令牌已断，撤掉注入、还原真麦")
+                        InjectorGuard.record("心跳超时 ${idle / 1000}s（App 进程不可见、令牌已断），已撤掉注入")
+                        guardCleanup("App 令牌已断")
                     }
                 } else if (idle >= GUARD_BEAT_IDLE_MS) {
                     guardExit("空闲且 App ${idle / 1000}s 没有任何事务（孤儿注入进程）"); return
@@ -1527,10 +1557,16 @@ class InjectorService : Binder {
         val builtin = mics.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC }
         if (warn && tuneMic == 2 && head == null) slog('W', "输入麦克风选了耳机麦，但没找到 USB/有线耳机麦 → 用机身麦")
         // phone15：蓝牙耳机（SCO / LE Audio）。没连上就回退「自动」（有线/USB 耳机麦优先，否则机身麦）；「自动」不主动选蓝牙（行为不变）
-        val bt = if (tuneMic == 3) mics.firstOrNull { it.type in BT_IN_TYPES } else null
-        if (warn && tuneMic == 3 && bt == null) slog('W', "输入麦克风选了蓝牙耳机，但没找到蓝牙耳机麦（SCO/LE）→ 回退自动")
+        // round11 P0：本次变声里蓝牙耳机麦已判定全 0 并回退 → 按「自动」选
+        val bt = if (tuneMic == 3 && !btFellBack) mics.firstOrNull { it.type in BT_IN_TYPES } else null
+        if (warn && tuneMic == 3 && btFellBack) slog('W', "输入麦克风选了蓝牙耳机，但本次变声里蓝牙耳机麦只录到全 0，已回退自动")
+        else if (warn && tuneMic == 3 && bt == null) slog('W', "输入麦克风选了蓝牙耳机，但没找到蓝牙耳机麦（SCO/LE）→ 回退自动")
         return when (tuneMic) { 1 -> builtin ?: head; 3 -> bt ?: head ?: builtin; else -> head ?: builtin }
     }
+    /** round11 P0：本次变声中蓝牙耳机麦重建后仍全 0 → 回退自动（开始变声 / 改「输入麦克风」设置时清除） */
+    @Volatile private var btFellBack = false
+    /** 当前录音指定的输入设备是不是蓝牙耳机麦 */
+    @Volatile private var curMicBt = false
     /** TYPE_BLUETOOTH_SCO(7)、TYPE_BLE_HEADSET(26，API 31) */
     private val BT_IN_TYPES = setOf(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, 26)
     /** 我们为蓝牙输入打开的通信设备 / SCO（停止时还原）；只在 shell 的 liveLoop 线程与看门狗线程里改 */
@@ -1581,7 +1617,7 @@ class InjectorService : Binder {
         if (d.dataAvail() >= 4) tunePl = d.readInt() != 0
         if (d.dataAvail() >= 4) tuneDnIn = d.readInt() != 0
         if (d.dataAvail() >= 4) tuneDnOut = d.readInt() != 0
-        if (d.dataAvail() >= 4) tuneMic = d.readInt().coerceIn(0, 3)
+        if (d.dataAvail() >= 4) { val m = d.readInt().coerceIn(0, 3); if (m != tuneMic) btFellBack = false; tuneMic = m }
         if (d.dataAvail() >= 12) {
             tuneVpOn = d.readInt() != 0; tuneVpThr = d.readFloat()
             val n = d.readInt()
@@ -2070,7 +2106,7 @@ class InjectorService : Binder {
             val freed = engine?.trimMemory().orEmpty()
             System.gc()
             if (oomTries > 1) {
-                lastError = "注入进程内存不足，变声已停止：请在设置里「强制停止注入进程」后重新开始"
+                lastError = "注入进程内存不足，变声已停止：请在设置里「停止注入」后重新开始"
                 micHint = lastError
                 slog('E', "实时变声主循环第 $oomTries 次内存不足（堆 ${heapLine()}），停止变声")
                 disarm("live-oom")
@@ -2131,7 +2167,8 @@ class InjectorService : Binder {
                     slog('I', "输入麦克风选择=${listOf("自动", "机身麦", "耳机麦", "蓝牙耳机").getOrElse(tuneMic) { "?" }}")
                     val want = pickMic(true)
                     curMicId = want?.id ?: -1
-                    if (want != null && want.type in BT_IN_TYPES) btEnable()
+                    curMicBt = want != null && want.type in BT_IN_TYPES
+                    if (curMicBt) btEnable()
                     if (want != null) slog('I', "LIVE 指定输入设备 ${want.type}/${want.productName} → ${r.setPreferredDevice(want)}")
                 }
                 r.startRecording()
@@ -2205,7 +2242,7 @@ class InjectorService : Binder {
                 micHint = ""; agc.stop()
                 slog('I', "传音：$why，关闭本机麦（避免系统静音目标应用）")
             }
-            micHint = ""; recRebuilds = 0
+            micHint = ""; recRebuilds = 0; btFellBack = false
             // 传音仅接收：不开本机麦，注入循环改由单调时钟按 10 ms 一帧驱动
             var noMicSince = 0L
             var biWarned = false; var biSilSec = 0
@@ -2254,14 +2291,14 @@ class InjectorService : Binder {
                                 val isBt = want.type in BT_IN_TYPES
                                 // phone15：蓝牙耳机断开 → 回退自动并提示；重新连上 → 再打开通话链路切回蓝牙
                                 if (wasBt && !isBt) {
-                                    if (tuneMic == 3) {
+                                    if (tuneMic == 3 && !btFellBack) {
                                         btRestore("蓝牙耳机已断开")
                                         micHint = "蓝牙耳机已断开，输入已回退自动"
                                         slog('W', "蓝牙耳机已断开 → 输入回退自动（${want.type}/${want.productName}）")
                                     } else btRestore("输入通道改为${listOf("自动", "机身麦", "耳机麦").getOrElse(tuneMic) { "?" }}")
                                 }
                                 if (isBt) { btEnable(); if (micHint.startsWith("蓝牙耳机已断开")) micHint = "" }
-                                curMicId = id
+                                curMicId = id; curMicBt = isBt
                                 slog('I', "输入设备变化 → ${want.type}/${want.productName} ${r.setPreferredDevice(want)}")
                                 if (isBt) Thread({ runCatching { Thread.sleep(600) }; logRoute(r, "蓝牙耳机：") }, "bt-route").apply { isDaemon = true; start() }
                             }
@@ -2343,6 +2380,8 @@ class InjectorService : Binder {
                 return true
             }
             var zeroFrames = 0
+            // round11 P0：蓝牙耳机麦全 0 判定（0 = 观察中，1 = 已重建一次，2 = 结束：有声 / 已回退）
+            var btStage = 0; var btWin = 0; var btNz = 0; var btPrevSrc = -1
             // alpha.6：录到的一直是平的数字静音（vivo V2148A 2.0.0：shell 录音源 7 连续十几分钟恒为 -87 dB，说话也不变）→ 依次换录音源。
             // 判据：连续 10 s 最大电平 < -84 dB 且波动 ≤ 1.5 dB；真实底噪会起伏（小米源 7 静默时 -80~-85 来回跳）
             // 纯 0（-120 dB）不算：通话降噪不说话时本来就输出全 0（2410DPN6CC），那是被系统静音的检测管的
@@ -2616,7 +2655,44 @@ class InjectorService : Binder {
                 // 降噪模式（VOICE_COMMUNICATION）不说话时降噪本身就会输出全 0，不能据此提示（alpha101 真机误报）
                 var allZero = rec != null && liveSource != android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
                 if (allZero) for (i in 0 until hop) if (inBuf[i].toInt() != 0) { allZero = false; break }
-                if (allZero) { if (++zeroFrames == 300) { micHint = "采集到的是纯静音（麦克风可能被系统静音或被占用）"; slog('W', micHint) } }
+                // round11 P0：选了「蓝牙耳机」且当前录音指定的是蓝牙麦 → 由下面的蓝牙判定处理，不出通用的纯静音提示
+                val btChk = rec != null && tuneMic == 3 && curMicBt && !btFellBack && btStage < 2
+                if (btChk) {
+                    var nz = false
+                    for (i in 0 until hop) if (inBuf[i].toInt() != 0) { nz = true; break }
+                    btWin++; if (nz) btNz++
+                    // 判定窗口：非通话源 3 s（全 0 不可能是降噪造成的）；通话源 7 会在不说话时输出全 0，用 10 s 且看非零比例
+                    val win = if (liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION) 1000 else 300
+                    if (btWin >= win) {
+                        val dead = btNz * 100 <= btWin   // 非零块 ≤ 1%（允许偶发尖峰）= 全 0
+                        val nzPct = btNz * 100 / btWin
+                        btWin = 0; btNz = 0
+                        if (!dead) {
+                            if (btStage == 1) { btStage = 2; slog('I', "蓝牙耳机麦：重建后有声音了（录音源 $liveSource，非零块 $nzPct%）"); if (micHint.startsWith("蓝牙耳机麦没有声音")) micHint = "" }
+                            else if (liveSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION) btStage = 2   // 源 7 一旦确认有声就不再判（避免不说话时误判）
+                        } else if (micHint.startsWith("麦克风被系统静音")) {
+                            // 被系统静音另有处理，不算蓝牙链路问题
+                        } else if (btStage == 0) {
+                            btStage = 1; btPrevSrc = liveSource
+                            slog('W', "蓝牙耳机麦：录音源 $liveSource 连续 ${win / 100}s 全 0（推断系统没建立蓝牙通话链路），重新打开通信设备并改用通话录音源 7 重建一次")
+                            micHint = "蓝牙耳机麦没有声音，正在重建"
+                            btRestore("蓝牙麦全 0，重建")
+                            liveSource = android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                            if (!rebuildRec("蓝牙麦全 0", count = false)) return
+                            continue
+                        } else {
+                            btStage = 2; btFellBack = true
+                            slog('W', "蓝牙耳机麦：重建后（录音源 $liveSource）仍 ${win / 100}s 全 0 → 本次变声输入回退自动（机身 / 有线耳机麦）")
+                            micHint = "蓝牙耳机麦没有声音（系统没建立通话链路），已改用手机麦"
+                            btRestore("蓝牙麦全 0，回退自动")
+                            if (btPrevSrc >= 0) liveSource = btPrevSrc
+                            if (!rebuildRec("蓝牙麦全 0 回退自动", count = false)) return
+                            continue
+                        }
+                    }
+                } else { btWin = 0; btNz = 0 }
+                if (allZero && btChk) zeroFrames = 0
+                else if (allZero) { if (++zeroFrames == 300) { micHint = "采集到的是纯静音（麦克风可能被系统静音或被占用）"; slog('W', micHint) } }
                 else { if (zeroFrames >= 300 || micHint.startsWith("没有收到")) micHint = ""; zeroFrames = 0 }
                 if (rec == null) { stuckT = System.nanoTime(); stuckSec = 0 }
                 if (System.nanoTime() - stuckT >= 1_000_000_000L) {

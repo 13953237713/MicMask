@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 #ifndef MM_ZYG_VERSION
-#define MM_ZYG_VERSION "1"
+#define MM_ZYG_VERSION "3"   // = module.prop versionCode = mm::MM_MODULE_BUILD
 #endif
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "MicMaskZyg", __VA_ARGS__)
 
@@ -63,7 +63,7 @@ mm::MmSlot* claim(mm::MmStat* st, int uid, const char* name) {
     if (!st || st->magic.load(std::memory_order_acquire) != mm::MM_STAT_MAGIC) {
         // 写入端还没初始化过 stat：读取端先填头（多个进程同时填结果一样）
         if (st) {
-            st->version = mm::MM_STAT_VERSION; st->slots = mm::MM_SLOTS; st->slotSize = sizeof(mm::MmSlot);
+            st->version = mm::MM_STAT_VERSION; st->slots = mm::MM_SLOTS; st->slotSize = sizeof(mm::MmSlot); st->build = mm::MM_MODULE_BUILD;
             st->magic.store(mm::MM_STAT_MAGIC, std::memory_order_release);
         } else return nullptr;
     }
