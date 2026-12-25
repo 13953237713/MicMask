@@ -1,0 +1,36 @@
+name: Build SDKFix (Xposed)
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: unpack
+        run: |
+          mkdir -p sdkfix/app/src/main/java/com/example/sdkfix sdkfix/app/src/main/resources/META-INF/xposed
+          cd sdkfix
+          echo 'cGx1Z2luTWFuYWdlbWVudCB7CiAgICByZXBvc2l0b3JpZXMgeyBnb29nbGUoKTsgbWF2ZW5DZW50cmFsKCk7IGdyYWRsZVBsdWdpblBvcnRhbCgpIH0KfQpkZXBlbmRlbmN5UmVzb2x1dGlvbk1hbmFnZW1lbnQgewogICAgcmVwb3NpdG9yaWVzIHsgZ29vZ2xlKCk7IG1hdmVuQ2VudHJhbCgpIH0KfQpyb290UHJvamVjdC5uYW1lID0gInNka2ZpeCIKaW5jbHVkZSgiOmFwcCIpCg==' | base64 -d > settings.gradle.kts
+          echo 'cGx1Z2lucyB7CiAgICBpZCgiY29tLmFuZHJvaWQuYXBwbGljYXRpb24iKSB2ZXJzaW9uICI4LjkuMSIgYXBwbHkgZmFsc2UKfQo=' | base64 -d > build.gradle.kts
+          echo 'YW5kcm9pZC51c2VBbmRyb2lkWD10cnVlCm9yZy5ncmFkbGUuanZtYXJncz0tWG14MmcK' | base64 -d > gradle.properties
+          echo 'cGx1Z2lucyB7IGlkKCJjb20uYW5kcm9pZC5hcHBsaWNhdGlvbiIpIH0KCmFuZHJvaWQgewogICAgbmFtZXNwYWNlID0gImNvbS5leGFtcGxlLnNka2ZpeCIKICAgIGNvbXBpbGVTZGsgPSAzNgoKICAgIGRlZmF1bHRDb25maWcgewogICAgICAgIGFwcGxpY2F0aW9uSWQgPSAiY29tLmV4YW1wbGUuc2RrZml4IgogICAgICAgIG1pblNkayA9IDI2CiAgICAgICAgdGFyZ2V0U2RrID0gMzUKICAgICAgICB2ZXJzaW9uQ29kZSA9IDEKICAgICAgICB2ZXJzaW9uTmFtZSA9ICIxLjAiCiAgICB9CiAgICBidWlsZFR5cGVzIHsKICAgICAgICByZWxlYXNlIHsgaXNNaW5pZnlFbmFibGVkID0gZmFsc2UgfQogICAgfQogICAgY29tcGlsZU9wdGlvbnMgewogICAgICAgIHNvdXJjZUNvbXBhdGliaWxpdHkgPSBKYXZhVmVyc2lvbi5WRVJTSU9OXzE3CiAgICAgICAgdGFyZ2V0Q29tcGF0aWJpbGl0eSA9IEphdmFWZXJzaW9uLlZFUlNJT05fMTcKICAgIH0KICAgIHBhY2thZ2luZyB7IHJlc291cmNlcyB7IG1lcmdlcyArPSAiTUVUQS1JTkYveHBvc2VkLyoiIH0gfQp9CgpkZXBlbmRlbmNpZXMgewogICAgY29tcGlsZU9ubHkoImlvLmdpdGh1Yi5saWJ4cG9zZWQ6YXBpOjEwMi4wLjAiKQogICAgY29tcGlsZU9ubHkoImFuZHJvaWR4LmFubm90YXRpb246YW5ub3RhdGlvbjoxLjguMCIpCn0K' | base64 -d > app/build.gradle.kts
+          echo 'PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4KPG1hbmlmZXN0IHhtbG5zOmFuZHJvaWQ9Imh0dHA6Ly9zY2hlbWFzLmFuZHJvaWQuY29tL2Fway9yZXMvYW5kcm9pZCI+CiAgICA8YXBwbGljYXRpb24gYW5kcm9pZDpsYWJlbD0iU0RLRml4IiBhbmRyb2lkOmhhc0NvZGU9InRydWUiIC8+CjwvbWFuaWZlc3Q+Cg==' | base64 -d > app/src/main/AndroidManifest.xml
+          echo 'cGFja2FnZSBjb20uZXhhbXBsZS5zZGtmaXg7CgppbXBvcnQgaW8uZ2l0aHViLmxpYnhwb3NlZC5hcGkuWHBvc2VkTW9kdWxlOwppbXBvcnQgaW8uZ2l0aHViLmxpYnhwb3NlZC5hcGkuWHBvc2VkTW9kdWxlSW50ZXJmYWNlLlBhY2thZ2VMb2FkZWRQYXJhbTsKCmltcG9ydCBqYXZhLmxhbmcucmVmbGVjdC5NZXRob2Q7CgpwdWJsaWMgY2xhc3MgSG9vayBleHRlbmRzIFhwb3NlZE1vZHVsZSB7CiAgICBwcml2YXRlIHN0YXRpYyBmaW5hbCBTdHJpbmcgVEFHID0gIlNES0ZpeCI7CgogICAgQE92ZXJyaWRlCiAgICBwdWJsaWMgdm9pZCBvblBhY2thZ2VMb2FkZWQoUGFja2FnZUxvYWRlZFBhcmFtIHBhcmFtKSB7CiAgICAgICAgdHJ5IHsKICAgICAgICAgICAgaWYgKCEiY29tLnZpdm8uc2RrcGx1Z2luIi5lcXVhbHMocGFyYW0uZ2V0UGFja2FnZU5hbWUoKSkpIHJldHVybjsKICAgICAgICAgICAgQ2xhc3NMb2FkZXIgY2wgPSBwYXJhbS5nZXREZWZhdWx0Q2xhc3NMb2FkZXIoKTsKICAgICAgICAgICAgQ2xhc3M8Pz4gYyA9IENsYXNzLmZvck5hbWUoImNvbS52aXZvLnNka3BsdWdpbi5VbmlvblNldHRpbmdzJGIiLCBmYWxzZSwgY2wpOwogICAgICAgICAgICBpbnQgbiA9IDA7CiAgICAgICAgICAgIGZvciAoTWV0aG9kIG0gOiBjLmdldERlY2xhcmVkTWV0aG9kcygpKSB7CiAgICAgICAgICAgICAgICBpZiAoISJoYXNBZ3JlZVByaXZhY3kiLmVxdWFscyhtLmdldE5hbWUoKSkpIGNvbnRpbnVlOwogICAgICAgICAgICAgICAgaWYgKG0uZ2V0UmV0dXJuVHlwZSgpICE9IGJvb2xlYW4uY2xhc3MpIGNvbnRpbnVlOwogICAgICAgICAgICAgICAgbS5zZXRBY2Nlc3NpYmxlKHRydWUpOwogICAgICAgICAgICAgICAgaG9vayhtKS5pbnRlcmNlcHQoY2hhaW4gLT4gQm9vbGVhbi5UUlVFKTsKICAgICAgICAgICAgICAgIG4rKzsKICAgICAgICAgICAgfQogICAgICAgICAgICBsb2coNCwgVEFHLCAiaG9va2VkIGhhc0FncmVlUHJpdmFjeSB4IiArIG4pOwogICAgICAgIH0gY2F0Y2ggKFRocm93YWJsZSB0KSB7CiAgICAgICAgICAgIGxvZyg0LCBUQUcsICJob29rIGZhaWxlZDogIiArIHQsIHQpOwogICAgICAgIH0KICAgIH0KfQo=' | base64 -d > app/src/main/java/com/example/sdkfix/Hook.java
+          echo 'Y29tLmV4YW1wbGUuc2RrZml4Lkhvb2s=' | base64 -d > app/src/main/resources/META-INF/xposed/java_init.list
+          echo 'bWluQXBpVmVyc2lvbj0xMDEKdGFyZ2V0QXBpVmVyc2lvbj0xMDIKc3RhdGljU2NvcGU9dHJ1ZQo=' | base64 -d > app/src/main/resources/META-INF/xposed/module.prop
+      - name: build
+        run: cd sdkfix && gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SDKFix
+          path: sdkfix/app/build/outputs/apk/debug/app-debug.apk
